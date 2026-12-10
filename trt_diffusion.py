@@ -191,9 +191,30 @@ def set_scheduler(policy, scheduler: str | None = None, steps: int | None = None
         d.num_inference_steps = int(steps)
 
 
+def set_encoder_fp16(policy, enable: bool = True):
+    """이미지 인코더(ResNet + spatial softmax)를 fp16 autocast 로 돌린다. 출력(global_cond)은 fp32 로 돌려준다.
+
+    청크당 1번 도는 부분이라 효과는 수 ms 이지만, 원본 해상도(480x640) 모델에서는 인코더 비중이 커진다.
+    """
+    d = policy.diffusion
+    d.__dict__.pop("_prepare_global_conditioning", None)  # 이전 패치 제거 → 클래스 원래 메서드
+    if not enable:
+        return policy
+    orig = d._prepare_global_conditioning
+    dev_type = torch.device(str(policy.config.device or "cuda")).type
+
+    def _prepare_global_conditioning_fp16(batch):
+        with torch.autocast(dev_type, dtype=torch.float16):
+            out = orig(batch)
+        return out.float()
+
+    d.__dict__["_prepare_global_conditioning"] = _prepare_global_conditioning_fp16
+    return policy
+
+
 def enable_trt(policy, engine_path: str | None = None, scheduler: str | None = "DDIM", steps: int | None = 10,
-               model_dir: str | None = None):
-    """로드된 DiffusionPolicy 의 UNet 을 TensorRT 엔진으로 교체한다."""
+               model_dir: str | None = None, encoder_fp16: bool = False):
+    """로드된 DiffusionPolicy 의 UNet 을 TensorRT 엔진으로 교체한다 (encoder_fp16=True 면 인코더도 fp16)."""
     if engine_path is None:
         engine_path = os.path.join(model_dir, ENGINE_DIR, "unet_fp16.engine")
     trt_unet = TRTUNet(engine_path, device=str(policy.config.device or "cuda"))
@@ -201,8 +222,10 @@ def enable_trt(policy, engine_path: str | None = None, scheduler: str | None = "
     _set_unet(d, trt_unet)  # PyTorch UNet(약 1GB)은 여기서 떨어져 나가 메모리 해제
     torch.cuda.empty_cache()
     set_scheduler(policy, scheduler, steps)
+    set_encoder_fp16(policy, encoder_fp16)
     print(f"[trt_diffusion] UNet → TensorRT ({os.path.basename(engine_path)}), "
-          f"{type(d.noise_scheduler).__name__} {d.num_inference_steps} steps")
+          f"{type(d.noise_scheduler).__name__} {d.num_inference_steps} steps, "
+          f"encoder {'fp16' if encoder_fp16 else 'fp32'}")
     return policy
 
 

@@ -19,7 +19,7 @@ from trt_diffusion import ENGINE_DIR, enable_trt, set_scheduler  # noqa: E402
 FPS = 30
 
 
-def run(model_dir, engine, use_trt, scheduler, steps, chunks):
+def run(model_dir, engine, use_trt, scheduler, steps, chunks, enc16=False):
     from lerobot.common.control_utils import predict_action
     from lerobot.policies.diffusion.modeling_diffusion import DiffusionPolicy
     from lerobot.policies.factory import make_pre_post_processors
@@ -29,7 +29,7 @@ def run(model_dir, engine, use_trt, scheduler, steps, chunks):
     policy = DiffusionPolicy.from_pretrained(model_dir).to("cuda").eval()
     pre, post = make_pre_post_processors(policy.config, pretrained_path=model_dir)
     if use_trt:
-        enable_trt(policy, engine, scheduler=scheduler, steps=steps)
+        enable_trt(policy, engine, scheduler=scheduler, steps=steps, encoder_fp16=enc16)
     else:
         set_scheduler(policy, scheduler, steps)
     cfg = policy.config
@@ -74,20 +74,21 @@ def main():
         ("LeRobot 원본 (PyTorch)", False, "DDIM", 10),
         ("TensorRT fp16", True, "DDPM", 100),
         ("TensorRT fp16", True, "DDIM", 10),
+        ("TensorRT fp16 + 인코더 fp16", True, "DDIM", 10, True),
     ]
     print(f"GPU: {torch.cuda.get_device_name()} | torch {torch.__version__} | 30 fps 동기 루프 가정\n")
     rows = []
-    for name, trt, sch, st in configs:
-        r = run(a.model_dir, engine, trt, sch, st, a.chunks)
+    for name, trt, sch, st, *enc in configs:
+        r = run(a.model_dir, engine, trt, sch, st, a.chunks, bool(enc and enc[0]))
         rows.append((name, f"{sch} {st}", r))
-        print(f"  측정 완료: {name:24s} {sch} {st:3d} → 청크 {r['gen']:7.1f} ms", flush=True)
+        print(f"  측정 완료: {name:28s} {sch} {st:3d} → 청크 {r['gen']:7.1f} ms", flush=True)
 
     base = rows[0][2]["gen"]
     n_act = rows[0][2]["n_act"]
-    print(f"\n{'구성':26s}{'디노이징':10s}{'청크 생성':>11s}{'(최대)':>9s}{'일반 스텝':>10s}"
+    print(f"\n{'구성':30s}{'디노이징':10s}{'청크 생성':>11s}{'(최대)':>9s}{'일반 스텝':>10s}"
           f"{'멈춤/청크':>10s}{'실제 제어':>10s}{'배속':>7s}{'GPU메모리':>10s}")
     for name, sch, r in rows:
-        print(f"{name:26s}{sch:10s}{r['gen']:9.1f}ms{r['gen_max']:7.0f}ms{r['step']:8.1f}ms"
+        print(f"{name:30s}{sch:10s}{r['gen']:9.1f}ms{r['gen_max']:7.0f}ms{r['step']:8.1f}ms"
               f"{r['stall']:8.0f}ms{r['hz']:8.1f}Hz{base / r['gen']:6.1f}x{r['mem']:8.2f}GB")
     print(f"\n청크 생성 = {n_act} 프레임마다 1번 일어나는 추론(이미지 인코더 + 디노이징 루프). "
           f"일반 스텝 = 큐에서 행동만 꺼내는 프레임.\n멈춤/청크 = 청크 생성이 한 프레임(33.3 ms)을 넘겨 로봇이 멈추는 시간. "

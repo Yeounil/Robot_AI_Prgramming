@@ -67,6 +67,7 @@ bash run_robot.sh
 | `TRT_SCHEDULER` | `DDIM` | `DDPM`으로 바꾸면 학습 설정 그대로 실행 (215 ms, 조금 더 정확) |
 | `TRT_STEPS` | 10 (DDPM이면 100) | 디노이징 단계 수. 정확도를 조금 올리려면 DDIM 20 |
 | `TRT_ENGINE` | `<policy.path>/trt/unet_fp16.engine` | 엔진 경로 직접 지정 |
+| `TRT_ENCODER_FP16` | `0` | `1`이면 이미지 인코더(ResNet18)도 fp16 autocast로 실행. 원본 480×640 모델에서 인코더가 10.1 → 7.1 ms (RTX 5060) |
 | `TRT_DISABLE` | – | `1`이면 TensorRT 없이 원래 PyTorch로 실행 (비교용) |
 
 예: `TRT_STEPS=20 bash run_robot.sh` / `TRT_DISABLE=1 bash run_robot.sh`

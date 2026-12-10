@@ -7,6 +7,7 @@
   TRT_SCHEDULER  디노이징 스케줄러 (기본 DDIM, 학습 설정 그대로 쓰려면 DDPM)
   TRT_STEPS      디노이징 단계 수 (기본 10, DDPM 이면 100)
   TRT_ENGINE     엔진 파일 경로 (기본 <policy.path>/trt/unet_fp16.engine)
+  TRT_ENCODER_FP16=1  이미지 인코더도 fp16 으로 (원본 해상도 모델에서 청크당 약 3 ms 단축)
   TRT_DISABLE=1  패치 없이 원래 PyTorch 로 실행 (비교용)
 """
 import os
@@ -34,7 +35,8 @@ def install_patch():
             raise FileNotFoundError(f"엔진 없음: {engine}\n먼저: python trt_diffusion.py build {pretrained_name_or_path}")
         sched = os.environ.get("TRT_SCHEDULER", "DDIM")
         steps = int(os.environ.get("TRT_STEPS", "100" if sched.upper() == "DDPM" else "10"))
-        return enable_trt(policy, engine, scheduler=sched, steps=steps)
+        enc16 = os.environ.get("TRT_ENCODER_FP16", "0") == "1"
+        return enable_trt(policy, engine, scheduler=sched, steps=steps, encoder_fp16=enc16)
 
     DiffusionPolicy.from_pretrained = classmethod(from_pretrained)
 

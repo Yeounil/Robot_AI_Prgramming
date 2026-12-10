@@ -2,6 +2,7 @@
 # Diffusion Policy + TensorRT 로 실물 SO-101 실행. 아래 변수만 자기 환경에 맞게 고친다.
 #   bash run_robot.sh                       # 기본: TensorRT + DDIM 10
 #   TRT_STEPS=20 bash run_robot.sh          # DDIM 20 (조금 더 정확, 조금 느림)
+#   TRT_ENCODER_FP16=1 bash run_robot.sh    # 이미지 인코더도 fp16 (원본 해상도 모델이면 권장)
 #   TRT_DISABLE=1 bash run_robot.sh         # TensorRT 없이 원본 PyTorch (비교용)
 set -e
 cd "$(dirname "$0")"
