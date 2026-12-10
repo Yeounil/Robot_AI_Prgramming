@@ -19,49 +19,46 @@ LeRobot으로 학습한 Diffusion Policy 체크포인트(`config.json` + `model.
 - TensorRT fp16과 PyTorch의 출력 차이는 0.2% 이하다. 데이터셋 영상으로 잰 행동 오차는 소수 둘째 자리까지 같았다.
 - 청크 하나는 32스텝, 30 fps 기준 1.07초 분량이다. DDIM 10이면 한 프레임(33 ms) 안에 다음 청크가 나와서 로봇이 멈칫하지 않는다.
 
+## 폴더 구성
+
+```
+diffusion_tensorrt/
+├── model/Final_cube_diffusion/   학습된 Diffusion 체크포인트 (git 에는 안 올라감)
+├── setup_build.sh                실행 PC 에서 한 번: TensorRT 설치 → 엔진 빌드 → 검증
+├── run_robot.sh                  실물 로봇 실행 (포트·카메라 변수만 수정)
+├── trt_diffusion.py              엔진 빌드(build)·검증(check)·런타임(enable_trt)
+├── lerobot_trt.py                lerobot-rollout / lerobot-record 실행기
+└── bench_compare.py              로봇 없이 원본 LeRobot 대비 속도 비교
+```
+
 ## 실행 PC (Ubuntu 22.04, conda `lerobot`, PyTorch 2.9.1 cu128)에서 할 일
 
-### 1. TensorRT 설치 (한 번만)
+이 폴더를 통째로 실행 PC에 복사한다. 그다음 아래 순서대로 진행한다.
 
-시스템 설치 없이 pip로 설치한다.
+### 1. 설치·엔진 빌드·검증 (한 번만, 2~5분)
 
 ```bash
 conda activate lerobot
-pip install tensorrt-cu12 onnx
-python -c "import tensorrt; print(tensorrt.__version__)"
+cd diffusion_tensorrt
+bash setup_build.sh            # 원본 대비 속도표까지 보려면: bash setup_build.sh --bench
 ```
 
-### 2. 엔진 빌드 (GPU당 한 번, 1~3분)
+- `pip install tensorrt-cu12 onnx`만 추가로 설치한다. torch와 lerobot 버전은 건드리지 않는다.
+- 엔진은 빌드한 GPU와 TensorRT 버전에서만 동작한다. 그래서 반드시 로봇을 돌릴 PC에서 만든다. 결과물은 `model/Final_cube_diffusion/trt/unet_fp16.engine`이다.
+- `UNet 1회 출력 상대오차`가 0.01 이하이면 정상이다.
 
-엔진은 빌드한 GPU와 TensorRT 버전에서만 동작한다. 반드시 로봇을 돌릴 PC에서 만든다.
+### 2. 로봇 실행
+
+`run_robot.sh` 위쪽의 변수를 자기 환경에 맞게 고친 뒤 실행한다. 고칠 변수는 포트, `robot.id`, 카메라 장치 번호, 작업 시간이다.
 
 ```bash
-cd trt_diffusion
-python trt_diffusion.py build ~/경로/Final_cube_diffusion
-# → Final_cube_diffusion/trt/unet_fp16.engine 생성
+bash run_robot.sh
 ```
 
-### 3. 검증 (선택, 30초)
-
-```bash
-python trt_diffusion.py check ~/경로/Final_cube_diffusion
-```
-
-`UNet 1회 출력 상대오차`가 0.01 이하이면 정상이다. 그 아래에 PyTorch 대비 속도가 표로 나온다.
-
-### 4. 로봇 실행
-
-평소 쓰던 `lerobot-record` 명령에서 앞부분만 `python lerobot_trt.py record`로 바꾼다. 나머지 인자는 그대로다.
-
-```bash
-python lerobot_trt.py record \
-  --robot.type=so101_follower --robot.port=/dev/ttyACM1 \
-  --robot.cameras="{ ... 평소와 동일 ... }" \
-  --policy.path=~/경로/Final_cube_diffusion \
-  --dataset.repo_id=<계정>/eval_cube ... (평소 인자 그대로)
-```
-
-실행 로그에 `[trt_diffusion] UNet → TensorRT (unet_fp16.engine), DDIMScheduler 10 steps`가 보이면 적용된 것이다.
+- 실행할 명령은 스크립트가 고른다. `lerobot-rollout`이 있으면 그것을 쓰고, 없으면 `lerobot-record`를 쓴다. LeRobot 0.6.1부터 정책 실행은 rollout이 맡는다.
+- 실행 로그에 `[trt_diffusion] UNet → TensorRT (unet_fp16.engine), DDIMScheduler 10 steps`가 보이면 TensorRT가 적용된 것이다.
+- **카메라 이름 주의:** 학습 데이터는 `overhead`에 그리퍼 카메라, `wrist`에 위쪽 카메라가 녹화되어 있다. 스크립트도 이 순서로 연결한다.
+- 직접 명령을 쓰고 싶다면, 평소 명령 앞에 `python lerobot_trt.py rollout`(또는 `record`)을 붙이면 된다. 나머지 인자는 그대로다.
 
 ### 옵션 (환경변수)
 
@@ -72,17 +69,11 @@ python lerobot_trt.py record \
 | `TRT_ENGINE` | `<policy.path>/trt/unet_fp16.engine` | 엔진 경로 직접 지정 |
 | `TRT_DISABLE` | – | `1`이면 TensorRT 없이 원래 PyTorch로 실행 (비교용) |
 
-예: `TRT_STEPS=20 python lerobot_trt.py record ...`
+예: `TRT_STEPS=20 bash run_robot.sh` / `TRT_DISABLE=1 bash run_robot.sh`
 
 ## 문제 해결
 
 - **`엔진을 읽지 못함`:** 다른 PC나 다른 TensorRT 버전에서 만든 엔진이다. 그 PC에서 `build`를 다시 실행한다.
 - **`ModuleNotFoundError: tensorrt`:** `conda activate lerobot` 상태에서 `pip install tensorrt-cu12`를 실행한다.
-- **`No module named diffusers`:** `pip install 'lerobot[diffusion]'`을 실행한다. Diffusion 정책 자체가 필요로 하는 패키지다.
+- **`No module named diffusers`:** `pip install 'diffusers>=0.27,<0.40'`을 실행한다. Diffusion 정책 자체가 필요로 하는 패키지다. `lerobot[diffusion]`으로 설치하면 lerobot 버전이 바뀔 수 있으니 피한다.
 - **배치 크기 오류:** 엔진은 배치 1 전용이다. 실물 로봇 실행은 항상 배치 1이다.
-
-## 파일
-
-- `trt_diffusion.py`: 엔진 빌드(`build`), 검증(`check`), 런타임(`TRTUNet`, `enable_trt`)
-- `lerobot_trt.py`: `lerobot-record`/`lerobot-rollout` 실행기. `DiffusionPolicy.from_pretrained`에 TensorRT 교체를 끼워 넣는다.
-- `bench_compare.py`: 로봇 없이 원본 LeRobot(PyTorch)과 TensorRT의 추론 속도를 비교한다. 30 fps 루프에서 멈춤 시간과 실제 제어 주기도 계산한다. 사용법: `python bench_compare.py <모델 폴더>`

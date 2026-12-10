@@ -2,5 +2,7 @@
 *.engine
 *.onnx
 trt/
+# 학습된 모델 가중치 (1.1 GB, GitHub 용량 제한 초과)
+model/
 __pycache__/
 *.pyc
