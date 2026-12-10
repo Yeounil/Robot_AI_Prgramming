@@ -1,0 +1,6 @@
+# 엔진·ONNX 는 GPU/TensorRT 버전마다 새로 빌드하므로 올리지 않음
+*.engine
+*.onnx
+trt/
+__pycache__/
+*.pyc
