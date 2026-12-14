@@ -126,11 +126,13 @@ def main():
     ap.add_argument("--ref-dir", default=os.path.join(HERE, "ref"))
     ap.add_argument("--episode", type=int, default=None,
                     help="기준을 이 에피소드 시작 화면으로 (큐브 배치까지 똑같이 맞춰 lerobot-replay 할 때)")
+    ap.add_argument("--frame", type=int, default=5,
+                    help="--episode 와 함께: 그 에피소드의 몇 번째 프레임을 기준으로 (tune_offsets.py 가 멈춘 잡기 순간)")
     ap.add_argument("--dataset-root", default=os.path.join(HERE, "..", "datasets", "final_cube_act"))
     args = ap.parse_args()
 
     if args.episode is not None:
-        refs = [cv2.resize(f, (W, H)) for f in episode_start_frames(args.dataset_root, args.episode)]
+        refs = [cv2.resize(f, (W, H)) for f in episode_start_frames(args.dataset_root, args.episode, args.frame)]
     else:
         refs = [np.array(Image.open(os.path.join(args.ref_dir, n)).convert("RGB").resize((W, H)))
                 for n in ("ref_top.png", "ref_gripper.png")]
@@ -148,7 +150,7 @@ def main():
     titles = [f"위 카메라 #{args.top} (wrist)", f"그리퍼 카메라 #{args.gripper} (overhead)"]
     if args.episode is not None:
         spots, heat = [], None       # 에피소드 기준일 때는 그 에피소드의 실제 큐브를 윤곽선으로 맞춘다
-        titles[0] += f"  — 기준: 에피소드 {args.episode}"
+        titles[0] += f"  — 기준: 에피소드 {args.episode} 프레임 {args.frame}"
 
     root = tk.Tk()
     root.title("카메라 정렬 — 학습 화면과 맞추기  (1 겹치기 / 2 윤곽선+큐브자리 / 3 실시간 / 4 학습화면 / 5 큐브열지도, ←→ 비율, q 종료)")
