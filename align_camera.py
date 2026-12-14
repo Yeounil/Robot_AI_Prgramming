@@ -3,8 +3,10 @@
   python align_camera.py                     # 위 카메라 0, 그리퍼 카메라 1
   python align_camera.py --top 2 --gripper 0
 
-화면: 왼쪽 = 위 카메라, 오른쪽 = 그리퍼 카메라. 각 화면에 학습 데이터 첫 프레임(ref/)을 겹쳐 보여준다.
-  1: 반투명 겹치기   2: 학습 화면 윤곽선(초록)만 겹치기   3: 실시간만   4: 학습 화면만
+화면: 왼쪽 = 위 카메라, 오른쪽 = 그리퍼 카메라. 각 화면에 학습 데이터 기준 화면(ref/, 에피소드 8~61 시작 프레임의
+중앙값)을 겹쳐 보여준다. 위 카메라의 노란 원 6개 = 학습 때 큐브를 놓던 자리 (2열 x 3행 격자, 보통 5칸 사용).
+  1: 반투명 겹치기   2: 학습 화면 윤곽선(초록) + 큐브 자리(노란 원)   3: 실시간만   4: 학습 화면만
+  5: 학습 때 큐브 위치 빈도(열지도)
   ←/→ 또는 마우스 휠: 겹치는 비율 조절,   q / Esc: 종료
 
 맞추는 순서
@@ -12,9 +14,12 @@
   2) 위 카메라 높이·각도를 옮겨 팔 받침 위치와 화면 크기를 학습 화면과 맞춘다.
      화면 아래 '배율' 이 1.00 근처가 되게: 1 보다 크면 지금 화면이 확대된 것 → 카메라를 더 높이/뒤로.
   3) 바구니와 A4 용지를 학습 화면 윤곽선 위치로 옮긴다.
+  3-1) 큐브를 노란 원 자리에 놓는다. 모델은 위 카메라로 큐브 위치를 정하고 그리퍼 카메라는 거의 안 쓴다.
+       학습 때 없던 자리에 놓으면 외운 자리(빈 곳)를 집으러 간다.
   4) 조명도 학습 때와 비슷한 밝기로 (화면 아래 '밝기' 비교).
 """
 import argparse
+import json
 import os
 import platform
 import threading
@@ -102,11 +107,19 @@ def main():
             for n in ("ref_top.png", "ref_gripper.png")]
     ref_edges = [edges(r) for r in refs]
     ref_gray0 = cv2.cvtColor(refs[0], cv2.COLOR_RGB2GRAY)
+    spots_file = os.path.join(args.ref_dir, "cube_spots.json")
+    spots = json.load(open(spots_file))["spots"] if os.path.isfile(spots_file) else []
+    freq_file = os.path.join(args.ref_dir, "cube_freq.npy")
+    heat = None
+    if os.path.isfile(freq_file):
+        f = np.load(freq_file).astype(np.float32)
+        f = f / max(float(f.max()), 1e-6)
+        heat = (cv2.applyColorMap((f * 255).astype(np.uint8), cv2.COLORMAP_JET)[..., ::-1], (f * 0.7)[..., None])
     cams = [Cam(args.top), Cam(args.gripper)]
     titles = [f"위 카메라 #{args.top} (wrist)", f"그리퍼 카메라 #{args.gripper} (overhead)"]
 
     root = tk.Tk()
-    root.title("카메라 정렬 — 학습 화면과 맞추기  (1 겹치기 / 2 윤곽선 / 3 실시간 / 4 학습화면, ←→ 비율, q 종료)")
+    root.title("카메라 정렬 — 학습 화면과 맞추기  (1 겹치기 / 2 윤곽선+큐브자리 / 3 실시간 / 4 학습화면 / 5 큐브열지도, ←→ 비율, q 종료)")
     canvas = tk.Label(root)
     canvas.pack()
     info = tk.Label(root, font=("Malgun Gothic", 11), justify="left", anchor="w")
@@ -119,7 +132,7 @@ def main():
         k = e.keysym.lower()
         if k in ("q", "escape"):
             root.destroy()
-        elif k in ("1", "2", "3", "4"):
+        elif k in ("1", "2", "3", "4", "5"):
             state["mode"] = int(k)
         elif k == "left":
             state["alpha"] = max(0.0, state["alpha"] - 0.1)
@@ -147,9 +160,15 @@ def main():
                 v[ref_edges[i]] = (0, 255, 0)
             elif m == 3:
                 v = live.copy()
+            elif m == 5 and i == 0 and heat is not None:
+                v = (live * (1 - heat[1]) + heat[0] * heat[1]).astype(np.uint8)
             else:
                 v = ref.copy()
-            cv2.putText(v, ["", "blend", "edges", "live", "train"][m], (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
+            if i == 0 and m in (2, 5):
+                for k, (x, y) in enumerate(spots):
+                    cv2.circle(v, (int(x), int(y)), 16, (255, 230, 0), 2)
+                    cv2.putText(v, str(k + 1), (int(x) - 5, int(y) + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 230, 0), 2)
+            cv2.putText(v, ["", "blend", "edges", "live", "train", "cube heat"][m], (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
             panels.append(v)
             bright.append((live.mean(), ref.mean()))
         img = np.hstack(panels)
