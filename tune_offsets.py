@@ -35,7 +35,11 @@ FPS = 30
 
 
 def grasp_events(act, state):
-    """그리퍼가 닫히기 시작했고, 1초 뒤에도 큐브에 걸려 다 못 닫힌(5~25) 순간 = 잡기."""
+    """잡기 순간 = 그리퍼가 '마지막으로' 닫히기 시작하는 프레임. 1초 뒤에도 큐브에 걸려 다 못 닫혔으면(5~25) 잡기.
+
+    열린 구간(명령 > 20) 안에서 중간에 조금 좁혔다가(예: 57 → 38) 이동한 뒤 닫는 경우가 있으므로,
+    구간 끝(닫힘) 직전의 정체 값 기준으로 마지막 하강 시작점을 찾는다.
+    """
     g = act[:, 5]
     out, t = [], 0
     while t < len(g):
@@ -43,8 +47,12 @@ def grasp_events(act, state):
             u = t
             while u < len(g) and g[u] > 20:
                 u += 1
-            seg = g[t:u]
-            tg = t + int(np.where(seg >= seg.max() - 5)[0][-1])
+            if u >= len(g):
+                break
+            w = g[max(t, u - 60):max(t + 1, u - 5)]
+            plateau = float(np.median(w))
+            idx = np.where(g[t:u] >= plateau - 1.0)[0]
+            tg = t + int(idx[-1]) if len(idx) else u - 1
             later = state[min(tg + 30, len(g) - 1), 5]
             if 5 <= later <= 25:
                 out.append(tg)
