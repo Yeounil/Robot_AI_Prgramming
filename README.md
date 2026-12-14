@@ -26,6 +26,7 @@ diffusion_tensorrt/
 ├── model/Final_cube_diffusion/   학습된 Diffusion 체크포인트 (git 에는 안 올라감)
 ├── setup_build.sh                실행 PC 에서 한 번: TensorRT 설치 → 엔진 빌드 → 검증
 ├── run_robot.sh                  실물 로봇 실행 (포트·카메라 변수만 수정)
+├── run_robot.ps1                 같은 동작의 Windows(PowerShell) 버전
 ├── trt_diffusion.py              엔진 빌드(build)·검증(check)·런타임(enable_trt)
 ├── lerobot_trt.py                lerobot-rollout / lerobot-record 실행기
 └── bench_compare.py              로봇 없이 원본 LeRobot 대비 속도 비교
@@ -71,6 +72,30 @@ bash run_robot.sh
 | `TRT_DISABLE` | – | `1`이면 TensorRT 없이 원래 PyTorch로 실행 (비교용) |
 
 예: `TRT_STEPS=20 bash run_robot.sh` / `TRT_DISABLE=1 bash run_robot.sh`
+
+## Windows PC 에서 실행 (연구실 사전 시연용)
+
+WSL2 는 쓰지 않는다. 기본 WSL2 커널에 USB 카메라 드라이버(UVC)가 없어서 카메라가 안 잡힌다. Windows 에 바로 설치한 LeRobot 가상환경을 쓴다.
+
+```powershell
+# 1. 한 번만: TensorRT 설치 (torch 가 cu130 이면 cu13, cu12x 이면 cu12) → 엔진 빌드 → 검증
+uv pip install --python <venv>\Scripts\python.exe tensorrt-cu13 onnx "diffusers>=0.27,<0.40"
+<venv>\Scripts\python.exe trt_diffusion.py build model\Final_cube_diffusion
+<venv>\Scripts\python.exe trt_diffusion.py check model\Final_cube_diffusion
+
+# 2. 포트·카메라 번호 확인
+lerobot-find-port
+lerobot-find-cameras opencv      # outputs\captured_images 사진으로 어느 번호가 그리퍼/위 카메라인지 확인
+
+# 3. 실행 (값은 인자로 넘긴다)
+powershell -ExecutionPolicy Bypass -File run_robot.ps1 -Port COM5 -GripperCam 1 -TopCam 0
+powershell -ExecutionPolicy Bypass -File run_robot.ps1 -DryRun   # 실행할 명령만 출력
+```
+
+- 옵션: `-Steps 20`, `-Scheduler DDPM`, `-EncoderFp16`, `-NoTrt`, `-Duration 120`. 나머지 lerobot-rollout 인자는 뒤에 붙이면 그대로 전달된다.
+- 카메라는 DirectShow(`backend: 700`)와 `MJPG` 로 연다. 기본값인 MSMF 는 카메라를 여는 데 수십 초가 걸리는 경우가 있다.
+- 캘리브레이션: 같은 로봇 팔이면 리눅스 PC 의 `~/.cache/huggingface/lerobot/calibration/robots/so_follower/my_follower.json` 을 Windows 의 `%USERPROFILE%\.cache\huggingface\lerobot\calibration\robots\so_follower\` 에 복사하면 다시 할 필요가 없다.
+- 노트북이면 전원을 연결하고 고성능 모드로 둔다.
 
 ## 문제 해결
 
