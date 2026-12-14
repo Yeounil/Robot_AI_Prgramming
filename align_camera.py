@@ -96,15 +96,44 @@ def estimate(ref_gray, live_rgb, orb, bf):
     return s, rot, c[0] - W / 2, c[1] - H / 2, int(inl.sum())
 
 
+def episode_start_frames(dataset_root, episode, frame=5):
+    """데이터셋 에피소드의 시작 프레임 (위 카메라, 그리퍼 카메라). 녹화 재생(lerobot-replay) 전에 큐브 배치를 똑같이 맞출 때."""
+    import glob
+
+    import av
+    import pandas as pd
+
+    epm = pd.concat(pd.read_parquet(f) for f in glob.glob(os.path.join(dataset_root, "meta", "episodes", "*", "*.parquet")))
+    m = epm.set_index("episode_index").loc[episode]
+    out = []
+    for cam in ("observation.images.wrist", "observation.images.overhead"):   # wrist=위 카메라, overhead=그리퍼 카메라
+        ci, fi = int(m[f"videos/{cam}/chunk_index"]), int(m[f"videos/{cam}/file_index"])
+        t0 = float(m[f"videos/{cam}/from_timestamp"]) + frame / 30
+        with av.open(os.path.join(dataset_root, "videos", cam, f"chunk-{ci:03d}", f"file-{fi:03d}.mp4")) as c:
+            st = c.streams.video[0]
+            c.seek(int(max(0.0, t0 - 1.0) / st.time_base), stream=st, backward=True)
+            for fr in c.decode(st):
+                if float(fr.pts * st.time_base) >= t0 - 1e-3:
+                    out.append(fr.to_ndarray(format="rgb24"))
+                    break
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--top", type=int, default=0, help="위 카메라 번호 (모델 입력 이름 wrist)")
     ap.add_argument("--gripper", type=int, default=1, help="그리퍼 카메라 번호 (모델 입력 이름 overhead)")
     ap.add_argument("--ref-dir", default=os.path.join(HERE, "ref"))
+    ap.add_argument("--episode", type=int, default=None,
+                    help="기준을 이 에피소드 시작 화면으로 (큐브 배치까지 똑같이 맞춰 lerobot-replay 할 때)")
+    ap.add_argument("--dataset-root", default=os.path.join(HERE, "..", "datasets", "final_cube_act"))
     args = ap.parse_args()
 
-    refs = [np.array(Image.open(os.path.join(args.ref_dir, n)).convert("RGB").resize((W, H)))
-            for n in ("ref_top.png", "ref_gripper.png")]
+    if args.episode is not None:
+        refs = [cv2.resize(f, (W, H)) for f in episode_start_frames(args.dataset_root, args.episode)]
+    else:
+        refs = [np.array(Image.open(os.path.join(args.ref_dir, n)).convert("RGB").resize((W, H)))
+                for n in ("ref_top.png", "ref_gripper.png")]
     ref_edges = [edges(r) for r in refs]
     ref_gray0 = cv2.cvtColor(refs[0], cv2.COLOR_RGB2GRAY)
     spots_file = os.path.join(args.ref_dir, "cube_spots.json")
@@ -117,6 +146,9 @@ def main():
         heat = (cv2.applyColorMap((f * 255).astype(np.uint8), cv2.COLORMAP_JET)[..., ::-1], (f * 0.7)[..., None])
     cams = [Cam(args.top), Cam(args.gripper)]
     titles = [f"위 카메라 #{args.top} (wrist)", f"그리퍼 카메라 #{args.gripper} (overhead)"]
+    if args.episode is not None:
+        spots, heat = [], None       # 에피소드 기준일 때는 그 에피소드의 실제 큐브를 윤곽선으로 맞춘다
+        titles[0] += f"  — 기준: 에피소드 {args.episode}"
 
     root = tk.Tk()
     root.title("카메라 정렬 — 학습 화면과 맞추기  (1 겹치기 / 2 윤곽선+큐브자리 / 3 실시간 / 4 학습화면 / 5 큐브열지도, ←→ 비율, q 종료)")
