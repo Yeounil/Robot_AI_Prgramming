@@ -29,7 +29,9 @@ diffusion_tensorrt/
 ├── run_robot.ps1                 같은 동작의 Windows(PowerShell) 버전
 ├── trt_diffusion.py              엔진 빌드(build)·검증(check)·런타임(enable_trt)
 ├── lerobot_trt.py                lerobot-rollout / lerobot-record 실행기
-└── bench_compare.py              로봇 없이 원본 LeRobot 대비 속도 비교
+├── bench_compare.py              로봇 없이 원본 LeRobot 대비 속도 비교
+├── align_camera.py               카메라 구도·작업대 배치를 학습 화면과 맞추는 실시간 도구
+└── ref/                          학습 데이터 첫 프레임 (위/그리퍼 카메라)
 ```
 
 ## 실행 PC (Ubuntu 22.04, conda `lerobot`, PyTorch 2.9.1 cu128)에서 할 일
@@ -86,6 +88,9 @@ uv pip install --python <venv>\Scripts\python.exe tensorrt-cu13 onnx "diffusers>
 # 2. 포트·카메라 번호 확인
 lerobot-find-port
 lerobot-find-cameras opencv      # outputs\captured_images 사진으로 어느 번호가 그리퍼/위 카메라인지 확인
+
+# 2-1. 카메라 구도·바구니·A4 위치를 학습 화면에 맞추기 (로봇 안 움직임, 초록 윤곽선 = 학습 화면)
+<venv>\Scripts\python.exe align_camera.py --top 0 --gripper 1
 
 # 3. 실행 (값은 인자로 넘긴다)
 powershell -ExecutionPolicy Bypass -File run_robot.ps1 -Port COM5 -GripperCam 1 -TopCam 0
