@@ -7,6 +7,8 @@
 #   powershell -ExecutionPolicy Bypass -File run_robot.ps1 -Model model\Final_cube_diffusion   # 다른 모델 (엔진은 모델마다 따로 build)
 #   powershell -ExecutionPolicy Bypass -File run_robot.ps1 -NoTrt                   # TensorRT 없이 원본 PyTorch (비교용)
 #   powershell -ExecutionPolicy Bypass -File run_robot.ps1 -DryRun                  # 실행할 명령만 출력
+#   powershell -ExecutionPolicy Bypass -File run_robot.ps1 -NoOffsets               # joint_offsets.json 관절 보정값 끄기
+#   (joint_offsets.json 이 있으면 자동 적용. tune_offsets.py 로 만든다: 녹화 재생이 큐브 옆을 집을 때)
 #   그 밖의 lerobot-rollout 인자는 뒤에 그대로 붙이면 전달된다 (예: --display_data=true)
 #
 # 처음 한 번 확인할 것
@@ -30,6 +32,7 @@ param(
     [switch]$EncoderFp32,                      # 기본은 이미지 인코더 fp16 autocast, 이 스위치로 끔
     [switch]$NoTrt,
     [switch]$DryRun,
+    [switch]$NoOffsets,
     [string]$Python     = "",                  # 비우면: 활성화된 가상환경 → C:\Users\<사용자>\robot_course\env 순서로 찾음
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest
 )
@@ -67,6 +70,8 @@ $env:TRT_SCHEDULER = $Scheduler
 if ($Steps -gt 0) { $env:TRT_STEPS = "$Steps" } else { Remove-Item Env:TRT_STEPS -ErrorAction SilentlyContinue }
 $env:TRT_ENCODER_FP16 = $(if ($EncoderFp32) { "0" } else { "1" })
 $env:TRT_DISABLE      = $(if ($NoTrt) { "1" } else { "0" })
+$env:JOINT_OFFSETS    = $(if ($NoOffsets) { "none" } else { "" })
+if (-not $NoOffsets -and (Test-Path "joint_offsets.json")) { Write-Host "[run_robot] 관절 보정값 적용: $(Get-Content joint_offsets.json -Raw -Encoding UTF8)" }
 
 $cam = "type: opencv, width: 640, height: 480, fps: 30, backend: $Backend, fourcc: $Fourcc"
 $cameras = "{ overhead: {$cam, index_or_path: $GripperCam}, wrist: {$cam, index_or_path: $TopCam} }"

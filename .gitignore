@@ -6,3 +6,4 @@ trt/
 model/
 __pycache__/
 *.pyc
+joint_offsets.json

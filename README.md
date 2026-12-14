@@ -92,6 +92,10 @@ lerobot-find-cameras opencv      # outputs\captured_images 사진으로 어느 �
 # 2-1. 카메라 구도·바구니·A4 위치를 학습 화면에 맞추기 (로봇 안 움직임, 초록 윤곽선 = 학습 화면)
 <venv>\Scripts\python.exe align_camera.py --top 0 --gripper 1
 
+# 2-2. 녹화 재생이 큐브 옆을 집으면: 관절 보정값 맞추기 (로봇이 움직임. 먼저 align_camera.py --episode 40 으로 큐브 배치를 똑같이)
+<venv>\Scripts\python.exe tune_offsets.py --episode 40      # 잡는 순간마다 멈춤 → p/l/e/w/r <각도> 로 조정 → s 저장
+<venv>\Scripts\python.exe lerobot_trt.py replay --robot.type=so101_follower --robot.port=COM4 --robot.id=my_follower --dataset.repo_id=Yeounil/final_cube_act --dataset.root=..\datasets\final_cube_act --dataset.episode=40   # 보정값 적용 재생으로 확인
+
 # 3. 실행 (값은 인자로 넘긴다)
 powershell -ExecutionPolicy Bypass -File run_robot.ps1 -Port COM5 -GripperCam 1 -TopCam 0
 powershell -ExecutionPolicy Bypass -File run_robot.ps1 -DryRun   # 실행할 명령만 출력
@@ -102,6 +106,7 @@ powershell -ExecutionPolicy Bypass -File run_robot.ps1 -DryRun   # 실행할 명
 - 카메라는 DirectShow(`backend: 700`)와 `MJPG` 로 연다. 기본값인 MSMF 는 카메라를 여는 데 수십 초가 걸리는 경우가 있다.
 - 캘리브레이션: 같은 로봇 팔이면 리눅스 PC 의 `~/.cache/huggingface/lerobot/calibration/robots/so_follower/my_follower.json` 을 Windows 의 `%USERPROFILE%\.cache\huggingface\lerobot\calibration\robots\so_follower\` 에 복사하면 다시 할 필요가 없다.
 - 노트북이면 전원을 연결하고 고성능 모드로 둔다.
+- 관절 보정값(`joint_offsets.json`)이 있으면 `run_robot.ps1` 과 `lerobot_trt.py` 가 자동 적용한다 (`-NoOffsets` 로 끔). 녹화 때와 다른 캘리브레이션을 보정한다: 로봇 명령 = 모델 출력 + 보정값, 모델이 보는 상태 = 읽은 값 - 보정값. 팔마다 다르므로 git 에는 올리지 않는다.
 
 ## 문제 해결
 
