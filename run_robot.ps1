@@ -8,6 +8,7 @@
 #   powershell -ExecutionPolicy Bypass -File run_robot.ps1 -NoTrt                   # TensorRT 없이 원본 PyTorch (비교용)
 #   powershell -ExecutionPolicy Bypass -File run_robot.ps1 -DryRun                  # 실행할 명령만 출력
 #   powershell -ExecutionPolicy Bypass -File run_robot.ps1 -NoOffsets               # joint_offsets.json 관절 보정값 끄기
+#   powershell -ExecutionPolicy Bypass -File run_robot.ps1 -Model ..\model\act_final -NoTrt -ActSmooth 5 --policy.n_action_steps=50   # ACT: 떨림 제거 + 50 스텝마다 다시 계획
 #   (joint_offsets.json 이 있으면 자동 적용. tune_offsets.py 로 만든다: 녹화 재생이 큐브 옆을 집을 때)
 #   그 밖의 lerobot-rollout 인자는 뒤에 그대로 붙이면 전달된다 (예: --display_data=true)
 #
@@ -15,6 +16,8 @@
 #   lerobot-find-port               → 팔로워암 COM 번호 (-Port)
 #   lerobot-find-cameras opencv     → 카메라 번호. outputs\captured_images 사진으로 어느 번호가 어느 카메라인지 확인
 #   python trt_diffusion.py build ..\model\pretrained_model   → 이 PC GPU 용 엔진 (모델/GPU/TensorRT 바뀌면 다시)
+#   python trt_act.py build ..\model\act_final               → ACT 모델용 엔진 (config.json 의 type 이 act 면 자동으로 이 엔진을 쓴다. 없으면 PyTorch)
+[CmdletBinding(PositionalBinding = $false)]   # 뒤에 붙인 lerobot 인자가 -Port, -RobotId 자리로 들어가지 않게
 param(
     [string]$Model      = "..\model\pretrained_model",   # 원본 해상도(480x640) 모델. 이전 240x320 모델: model\Final_cube_diffusion
     [string]$Port       = "COM4",              # 팔로워암 포트 (연구실 PC: CH343 = COM4)
@@ -33,6 +36,13 @@ param(
     [switch]$NoTrt,
     [switch]$DryRun,
     [switch]$NoOffsets,
+    [int]$ActSmooth     = 0,                   # ACT 전용: 청크 안 N 프레임 이동평균으로 떨림 제거 (예: 5). 0 이면 끔
+    [switch]$NoWarp,                           # view_warp.json (calib_view.py 로 만든 위 카메라 시점 보정) 끄기
+    [switch]$Rec,                              # 모델이 본 화면·관절 상태·명령을 rec\<시각>\ 에 저장 (어긋나는 순간 분석용)
+    [switch]$Recover,                          # 잡기를 놓치면 팔을 들고 다시 추론 (recover.py, ACT·Diffusion 공용)
+    [switch]$Assist,                           # 위 카메라에서 큐브를 찾아 ACT 의 잡는 자세를 그쪽으로 고침 (assist.py)
+    [switch]$Rtc,                              # pi05 전용: 추론을 뒤에서 돌리며 끊김 없이 이어 붙임 (--inference.type=rtc). 다듬기 엔진은 쓰지 않는다
+    [string]$Pi05Precision = "",               # pi05 전용: lerobot(원본 dtype, 약 7.5GB) | bf16(약 5GB) | 비우면 GPU 메모리 11GB 기준 자동
     [string]$Python     = "",                  # 비우면: 활성화된 가상환경 → C:\Users\<사용자>\robot_course\env 순서로 찾음
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest
 )
@@ -54,9 +64,29 @@ if (-not $Python) {
 if (-not (Test-Path $Python)) { throw "파이썬을 찾을 수 없음: $Python  (-Python 으로 LeRobot 가상환경의 python.exe 를 지정하세요)" }
 
 # --- 사전 점검 ---
-$engine = Join-Path $Model "trt\unet_fp16.engine"
-if (-not $NoTrt -and -not (Test-Path $engine)) {
-    throw "TensorRT 엔진 없음: $engine`n먼저: & `"$Python`" trt_diffusion.py build $Model"
+$policyType = (Get-Content (Join-Path $Model "config.json") -Raw -Encoding UTF8 | ConvertFrom-Json).type
+$useTrt = -not $NoTrt
+if ($policyType -eq "act") {
+    # ACT: 신경망 전체를 엔진 하나로 (trt_act.py). 엔진이 없으면 멈추지 않고 PyTorch 로 실행한다.
+    $engine = Join-Path $Model "trt\act_fp16.engine"
+    if ($useTrt -and -not (Test-Path $engine)) {
+        Write-Warning "ACT TensorRT 엔진 없음: $engine → PyTorch 로 실행합니다.`n  엔진 만들기: & `"$Python`" trt_act.py build $Model"
+        $useTrt = $false
+    }
+} elseif ($policyType -eq "pi05") {
+    # pi05: 행동 다듬기 단계만 엔진 (trt_pi05.py). 엔진이 없으면 PyTorch 로 실행한다. 단계 수는 -Steps (기본: 학습 설정 10)
+    $engine = Join-Path $Model "trt\pi05_step_fp16.engine"
+    if ($Rtc) { $useTrt = $false }
+    if ($useTrt -and -not (Test-Path $engine)) {
+        Write-Warning "pi05 TensorRT 엔진 없음: $engine → PyTorch 로 실행합니다 (청크당 약 2배 느림).`n  엔진 만들기: & `"$Python`" trt_pi05.py build $Model"
+        $useTrt = $false
+    }
+    if ($Task -eq "Grab and Move all cubes") { $Task = "Pick up all the cubes from the basket and place them on the white paper." }
+} else {
+    $engine = Join-Path $Model "trt\unet_fp16.engine"
+    if ($useTrt -and -not (Test-Path $engine)) {
+        throw "TensorRT 엔진 없음: $engine`n먼저: & `"$Python`" trt_diffusion.py build $Model"
+    }
 }
 $calib = Join-Path $env:USERPROFILE ".cache\huggingface\lerobot\calibration\robots\so_follower\$RobotId.json"
 if (-not (Test-Path $calib)) {
@@ -69,8 +99,18 @@ $env:PYTHONIOENCODING = "utf-8"
 $env:TRT_SCHEDULER = $Scheduler
 if ($Steps -gt 0) { $env:TRT_STEPS = "$Steps" } else { Remove-Item Env:TRT_STEPS -ErrorAction SilentlyContinue }
 $env:TRT_ENCODER_FP16 = $(if ($EncoderFp32) { "0" } else { "1" })
-$env:TRT_DISABLE      = $(if ($NoTrt) { "1" } else { "0" })
+$env:TRT_DISABLE      = $(if ($useTrt) { "0" } else { "1" })
 $env:JOINT_OFFSETS    = $(if ($NoOffsets) { "none" } else { "" })
+$env:ACT_SMOOTH       = $(if ($ActSmooth -gt 1) { "$ActSmooth" } else { "" })
+$env:VIEW_WARP        = $(if ($NoWarp) { "none" } else { "" })
+$env:DEBUG_REC        = $(if ($Rec) { "1" } else { "" })
+$env:RECOVER          = $(if ($Recover) { "1" } else { "" })
+$env:ASSIST           = $(if ($Assist) { "1" } else { "" })
+$env:PI05_TRT         = $(if ($useTrt) { "1" } else { "0" })
+$env:PI05_PRECISION   = $Pi05Precision
+$env:PI05_STEPS       = $(if ($policyType -eq "pi05" -and $Steps -gt 0) { "$Steps" } else { "" })
+if ($Assist) { Write-Host "[run_robot] 큐브 위치 보조 켬 (-Assist). 실행 중 [assist] 줄이 나와야 합니다" }
+if (-not $NoWarp -and (Test-Path "view_warp.json")) { Write-Host "[run_robot] 위 카메라 시점 보정 적용: view_warp.json (끄려면 -NoWarp)" }
 if (-not $NoOffsets -and (Test-Path "joint_offsets.json")) { Write-Host "[run_robot] 관절 보정값 적용: $(Get-Content joint_offsets.json -Raw -Encoding UTF8)" }
 
 $cam = "type: opencv, width: 640, height: 480, fps: 30, backend: $Backend, fourcc: $Fourcc"
@@ -88,7 +128,8 @@ $cmdArgs = @(
     "--duration=$Duration"
 ) + $Rest
 
-$mode = $(if ($NoTrt) { "PyTorch (TensorRT 끔)" } else { "TensorRT, $Scheduler $(if ($Steps -gt 0) { $Steps } else { 'default' }) steps, encoder fp16=$(-not $EncoderFp32)" })
+if ($Rtc) { $cmdArgs += "--inference.type=rtc" }
+$mode = $(if ($policyType -eq "pi05") { "pi05, 다듬기 $(if ($useTrt) { 'TensorRT' } else { 'PyTorch' })$(if ($Rtc) { ', RTC' })" } elseif (-not $useTrt) { "PyTorch (TensorRT 끔)" } elseif ($policyType -eq "act") { "ACT TensorRT (trt\act_fp16.engine)" } else { "TensorRT, $Scheduler $(if ($Steps -gt 0) { $Steps } else { 'default' }) steps, encoder fp16=$(-not $EncoderFp32)" })
 Write-Host "[run_robot] $mode"
 Write-Host "[run_robot] $Python $($cmdArgs -join ' ')"
 if ($DryRun) { return }

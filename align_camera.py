@@ -30,6 +30,8 @@ import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
+import view_warp
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 W, H = 640, 480
 
@@ -129,6 +131,7 @@ def main():
     ap.add_argument("--frame", type=int, default=5,
                     help="--episode 와 함께: 그 에피소드의 몇 번째 프레임을 기준으로 (tune_offsets.py 가 멈춘 잡기 순간)")
     ap.add_argument("--dataset-root", default=os.path.join(HERE, "..", "datasets", "final_cube_act"))
+    ap.add_argument("--no-warp", action="store_true", help="view_warp.json 시점 보정을 적용하지 않고 원본 화면으로")
     args = ap.parse_args()
 
     if args.episode is not None:
@@ -146,7 +149,10 @@ def main():
         f = np.load(freq_file).astype(np.float32)
         f = f / max(float(f.max()), 1e-6)
         heat = (cv2.applyColorMap((f * 255).astype(np.uint8), cv2.COLORMAP_JET)[..., ::-1], (f * 0.7)[..., None])
+    warp_m = None if args.no_warp else view_warp.make()
     cams = [Cam(args.top), Cam(args.gripper)]
+    if warp_m is not None:
+        print("[view_warp] 위 카메라 화면에 시점 보정 적용 (view_warp.json). 끄려면 --no-warp")
     titles = [f"위 카메라 #{args.top} (wrist)", f"그리퍼 카메라 #{args.gripper} (overhead)"]
     if args.episode is not None:
         spots, heat = [], None       # 에피소드 기준일 때는 그 에피소드의 실제 큐브를 윤곽선으로 맞춘다
@@ -182,6 +188,8 @@ def main():
     def tick():
         panels, bright = [], []
         lives = [c.read() for c in cams]
+        if warp_m is not None and lives[0] is not None:
+            lives[0] = warp_m(lives[0])      # 모델이 보게 될 화면 그대로
         for i, live in enumerate(lives):
             if live is None:
                 live = np.zeros((H, W, 3), np.uint8)

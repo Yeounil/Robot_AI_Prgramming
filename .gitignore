@@ -7,3 +7,9 @@ model/
 __pycache__/
 *.pyc
 joint_offsets.json
+view_warp.json
+calib/
+rec/
+assist.log
+_tf55/
+paligemma_tokenizer/
