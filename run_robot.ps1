@@ -1,7 +1,7 @@
 ﻿# Diffusion Policy + TensorRT 로 실물 SO-101 실행 (Windows / PowerShell 용, run_robot.sh 와 같은 동작)
 #
 #   powershell -ExecutionPolicy Bypass -File run_robot.ps1                          # 기본: TensorRT + DDIM 10
-#   powershell -ExecutionPolicy Bypass -File run_robot.ps1 -Port COM6 -GripperCam 2 -TopCam 0
+#   powershell -ExecutionPolicy Bypass -File run_robot.ps1 -Port COM4 -GripperCam 1 -TopCam 0
 #   powershell -ExecutionPolicy Bypass -File run_robot.ps1 -Steps 20                # DDIM 20 (조금 더 정확, 조금 느림)
 #   powershell -ExecutionPolicy Bypass -File run_robot.ps1 -EncoderFp16             # 이미지 인코더도 fp16 (원본 해상도 모델이면 권장)
 #   powershell -ExecutionPolicy Bypass -File run_robot.ps1 -NoTrt                   # TensorRT 없이 원본 PyTorch (비교용)
@@ -14,14 +14,14 @@
 #   python trt_diffusion.py build model\Final_cube_diffusion   → 이 PC GPU 용 엔진 (GPU/TensorRT 바뀌면 다시)
 param(
     [string]$Model      = "model\Final_cube_diffusion",
-    [string]$Port       = "COM5",              # 팔로워암 포트
+    [string]$Port       = "COM4",              # 팔로워암 포트 (연구실 PC: CH343 = COM4)
     [string]$RobotId    = "my_follower",       # 캘리브레이션할 때 쓴 --robot.id
     [string]$Task       = "Grab and Move all cubes",
     [double]$Duration   = 120,                 # 초
     # ⚠ 학습 데이터는 카메라 이름이 반대로 녹화되어 있다. 모델이 본 그대로 맞춰야 한다.
     #    overhead = 그리퍼(손목)에 달린 카메라,  wrist = 위에서 내려다보는 카메라
-    [int]$GripperCam    = 1,                   # 그리퍼 카메라 번호
-    [int]$TopCam        = 0,                   # 위 카메라 번호
+    [int]$GripperCam    = 1,                   # 그리퍼 카메라 번호 (연구실 PC 에서 확인: 1)
+    [int]$TopCam        = 0,                   # 위 카메라 번호 (연구실 PC 에서 확인: 0)
     [int]$Backend       = 700,                 # OpenCV 백엔드: 700 = DirectShow (MSMF 는 1400, 자동은 0)
     [string]$Fourcc     = "MJPG",              # 카메라 2대 동시 640x480@30 이면 MJPG 가 USB 대역폭에 안전
     [string]$Scheduler  = "DDIM",
