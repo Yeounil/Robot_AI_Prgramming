@@ -92,7 +92,8 @@ powershell -ExecutionPolicy Bypass -File run_robot.ps1 -Port COM5 -GripperCam 1 
 powershell -ExecutionPolicy Bypass -File run_robot.ps1 -DryRun   # 실행할 명령만 출력
 ```
 
-- 옵션: `-Steps 20`, `-Scheduler DDPM`, `-EncoderFp16`, `-NoTrt`, `-Duration 120`. 나머지 lerobot-rollout 인자는 뒤에 붙이면 그대로 전달된다.
+- 기본 모델은 `..\model\pretrained_model`(원본 480×640)이고 이미지 인코더는 fp16 이다 (RTX 5060 청크 33.7 → 30.9 ms, 정확도 동일). 다른 모델은 `-Model <폴더>` (모델마다 엔진을 따로 build).
+- 옵션: `-Steps 20`, `-Scheduler DDPM`, `-EncoderFp32`, `-NoTrt`, `-Duration 120`. 나머지 lerobot-rollout 인자는 뒤에 붙이면 그대로 전달된다.
 - 카메라는 DirectShow(`backend: 700`)와 `MJPG` 로 연다. 기본값인 MSMF 는 카메라를 여는 데 수십 초가 걸리는 경우가 있다.
 - 캘리브레이션: 같은 로봇 팔이면 리눅스 PC 의 `~/.cache/huggingface/lerobot/calibration/robots/so_follower/my_follower.json` 을 Windows 의 `%USERPROFILE%\.cache\huggingface\lerobot\calibration\robots\so_follower\` 에 복사하면 다시 할 필요가 없다.
 - 노트북이면 전원을 연결하고 고성능 모드로 둔다.

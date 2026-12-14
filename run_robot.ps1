@@ -3,7 +3,8 @@
 #   powershell -ExecutionPolicy Bypass -File run_robot.ps1                          # 기본: TensorRT + DDIM 10
 #   powershell -ExecutionPolicy Bypass -File run_robot.ps1 -Port COM4 -GripperCam 1 -TopCam 0
 #   powershell -ExecutionPolicy Bypass -File run_robot.ps1 -Steps 20                # DDIM 20 (조금 더 정확, 조금 느림)
-#   powershell -ExecutionPolicy Bypass -File run_robot.ps1 -EncoderFp16             # 이미지 인코더도 fp16 (원본 해상도 모델이면 권장)
+#   powershell -ExecutionPolicy Bypass -File run_robot.ps1 -EncoderFp32             # 이미지 인코더 fp32 (기본은 fp16: 원본 해상도 모델에서 33.7 → 30.9 ms, 정확도 동일)
+#   powershell -ExecutionPolicy Bypass -File run_robot.ps1 -Model model\Final_cube_diffusion   # 다른 모델 (엔진은 모델마다 따로 build)
 #   powershell -ExecutionPolicy Bypass -File run_robot.ps1 -NoTrt                   # TensorRT 없이 원본 PyTorch (비교용)
 #   powershell -ExecutionPolicy Bypass -File run_robot.ps1 -DryRun                  # 실행할 명령만 출력
 #   그 밖의 lerobot-rollout 인자는 뒤에 그대로 붙이면 전달된다 (예: --display_data=true)
@@ -11,9 +12,9 @@
 # 처음 한 번 확인할 것
 #   lerobot-find-port               → 팔로워암 COM 번호 (-Port)
 #   lerobot-find-cameras opencv     → 카메라 번호. outputs\captured_images 사진으로 어느 번호가 어느 카메라인지 확인
-#   python trt_diffusion.py build model\Final_cube_diffusion   → 이 PC GPU 용 엔진 (GPU/TensorRT 바뀌면 다시)
+#   python trt_diffusion.py build ..\model\pretrained_model   → 이 PC GPU 용 엔진 (모델/GPU/TensorRT 바뀌면 다시)
 param(
-    [string]$Model      = "model\Final_cube_diffusion",
+    [string]$Model      = "..\model\pretrained_model",   # 원본 해상도(480x640) 모델. 이전 240x320 모델: model\Final_cube_diffusion
     [string]$Port       = "COM4",              # 팔로워암 포트 (연구실 PC: CH343 = COM4)
     [string]$RobotId    = "my_follower",       # 캘리브레이션할 때 쓴 --robot.id
     [string]$Task       = "Grab and Move all cubes",
@@ -26,7 +27,7 @@ param(
     [string]$Fourcc     = "MJPG",              # 카메라 2대 동시 640x480@30 이면 MJPG 가 USB 대역폭에 안전
     [string]$Scheduler  = "DDIM",
     [int]$Steps         = 0,                   # 0 이면 DDIM 10 / DDPM 100
-    [switch]$EncoderFp16,
+    [switch]$EncoderFp32,                      # 기본은 이미지 인코더 fp16 autocast, 이 스위치로 끔
     [switch]$NoTrt,
     [switch]$DryRun,
     [string]$Python     = "",                  # 비우면: 활성화된 가상환경 → C:\Users\<사용자>\robot_course\env 순서로 찾음
@@ -34,6 +35,8 @@ param(
 )
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
+if (-not (Test-Path (Join-Path $Model "config.json"))) { throw "모델 폴더가 아님 (config.json 없음): $Model" }
+$Model = (Resolve-Path $Model).Path
 
 # --- 파이썬 (LeRobot 이 설치된 가상환경) ---
 if (-not $Python) {
@@ -62,7 +65,7 @@ if ($GripperCam -eq $TopCam) { throw "-GripperCam 과 -TopCam 이 같은 번호(
 $env:PYTHONIOENCODING = "utf-8"
 $env:TRT_SCHEDULER = $Scheduler
 if ($Steps -gt 0) { $env:TRT_STEPS = "$Steps" } else { Remove-Item Env:TRT_STEPS -ErrorAction SilentlyContinue }
-$env:TRT_ENCODER_FP16 = $(if ($EncoderFp16) { "1" } else { "0" })
+$env:TRT_ENCODER_FP16 = $(if ($EncoderFp32) { "0" } else { "1" })
 $env:TRT_DISABLE      = $(if ($NoTrt) { "1" } else { "0" })
 
 $cam = "type: opencv, width: 640, height: 480, fps: 30, backend: $Backend, fourcc: $Fourcc"
@@ -80,7 +83,7 @@ $cmdArgs = @(
     "--duration=$Duration"
 ) + $Rest
 
-$mode = $(if ($NoTrt) { "PyTorch (TensorRT 끔)" } else { "TensorRT, $Scheduler $(if ($Steps -gt 0) { $Steps } else { 'default' }) steps, encoder fp16=$([bool]$EncoderFp16)" })
+$mode = $(if ($NoTrt) { "PyTorch (TensorRT 끔)" } else { "TensorRT, $Scheduler $(if ($Steps -gt 0) { $Steps } else { 'default' }) steps, encoder fp16=$(-not $EncoderFp32)" })
 Write-Host "[run_robot] $mode"
 Write-Host "[run_robot] $Python $($cmdArgs -join ' ')"
 if ($DryRun) { return }
