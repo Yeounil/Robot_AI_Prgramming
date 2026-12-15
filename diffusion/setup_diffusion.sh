@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # 실행 PC 에서 한 번만: TensorRT 설치 → 엔진 빌드 → 정확도 검증 (→ 속도 비교)
-#   bash setup_build.sh            # 설치 + 빌드 + 검증
-#   bash setup_build.sh --bench    # 위 + 원본 LeRobot 과 속도 비교표
+#   bash diffusion/setup_diffusion.sh            # 설치 + 빌드 + 검증
+#   bash diffusion/setup_diffusion.sh --bench    # 위 + 원본 LeRobot 과 속도 비교표
 set -e
+[ -n "$MODEL" ] && MODEL=$(cd "$MODEL" 2>/dev/null && pwd || echo "$MODEL")   # 상대 경로는 실행한 위치 기준
 cd "$(dirname "$0")"
-MODEL=model/Final_cube_diffusion
+MODEL=${MODEL:-../model/Final_cube_diffusion}   # <저장소>/model/Final_cube_diffusion
 
 if [ "${CONDA_DEFAULT_ENV}" != "lerobot" ]; then
   echo "[경고] conda 환경이 'lerobot' 이 아님 (현재: ${CONDA_DEFAULT_ENV:-없음}). 먼저: conda activate lerobot"
@@ -22,4 +23,4 @@ python trt_diffusion.py check "$MODEL"
 if [ "$1" = "--bench" ]; then
   python bench_compare.py "$MODEL"
 fi
-echo "완료. 로봇 실행: bash run_robot.sh"
+echo "완료. 로봇 실행: bash diffusion/run_diffusion.sh"

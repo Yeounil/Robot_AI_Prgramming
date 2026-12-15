@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # π0.5 (pi05) 실행 PC 에서 한 번만: 필요한 패키지 설치 → TensorRT 엔진 3개 빌드 → 속도·오차 측정. 로봇은 움직이지 않는다.
-#   bash setup_pi05.sh                       # 모델: ../model/pi05_final
-#   bash setup_pi05.sh /path/to/pi05_final   # 다른 모델 폴더 (config.json + model.safetensors 가 든 pretrained_model 폴더)
-#   PYTHON=/path/to/python bash setup_pi05.sh   # 가상환경을 활성화하지 않고 파이썬을 직접 지정
-#   SKIP_BENCH=1 bash setup_pi05.sh          # 마지막 측정 생략
+#   bash pi05/setup_pi05.sh                       # 모델: <저장소>/model/pi05_final
+#   bash pi05/setup_pi05.sh /path/to/pi05_final   # 다른 모델 폴더 (config.json + model.safetensors 가 든 pretrained_model 폴더)
+#   PYTHON=/path/to/python bash pi05/setup_pi05.sh   # 가상환경을 활성화하지 않고 파이썬을 직접 지정
+#   SKIP_BENCH=1 bash pi05/setup_pi05.sh          # 마지막 측정 생략
 # 모델이나 GPU 가 바뀌면 다시 실행한다 (엔진은 GPU·TensorRT 버전·가중치마다 따로 만들어야 한다).
 set -e
-cd "$(dirname "$0")"
-MODEL=${1:-../model/pi05_final}
+MODEL=${1:-$MODEL}
+[ -n "$MODEL" ] && MODEL=$(cd "$MODEL" 2>/dev/null && pwd || echo "$MODEL")   # 상대 경로는 실행한 위치 기준
+cd "$(dirname "$0")"                                                   # 이 폴더(pi05/)에서 실행: _tf55/, paligemma_tokenizer/ 가 여기 생긴다
+MODEL=${MODEL:-../model/pi05_final}
 PY=${PYTHON:-python}
 export PYTHONIOENCODING=utf-8
 
@@ -40,7 +42,7 @@ if [ ! -f paligemma_tokenizer/tokenizer.json ]; then
   "$PY" -c "from huggingface_hub import snapshot_download as d; d('google/paligemma-3b-pt-224', allow_patterns=['*.json'], local_dir='paligemma_tokenizer')" 2>/dev/null \
     && echo "토크나이저를 paligemma_tokenizer/ 에 내려받음" \
     || { rm -rf paligemma_tokenizer; echo "[오류] 토크나이저가 없습니다. 둘 중 하나를 하세요:"; \
-         echo "  (1) 다른 PC 의 diffusion_tensorrt/paligemma_tokenizer 폴더(17MB)를 이 폴더로 복사"; \
+         echo "  (1) 다른 PC 의 pi05/paligemma_tokenizer 폴더(17MB)를 이 폴더로 복사"; \
          echo "  (2) https://huggingface.co/google/paligemma-3b-pt-224 에서 이용 승인 후 'hf auth login', 다시 실행"; exit 1; }
 fi
 
@@ -56,4 +58,4 @@ if ! "$PY" trt_pi05.py build "$MODEL" --part prefix; then
   echo "[경고] 언어 앞부분 엔진을 만들지 못했습니다 (RAM 이 16GB 미만이면 메모리 부족일 수 있음). 이 부분은 PyTorch 로 실행됩니다."
 fi
 [ "$SKIP_BENCH" = "1" ] || "$PY" trt_pi05.py bench "$MODEL"
-echo "완료. 로봇 실행: bash run_pi05.sh  (모델이 다른 곳이면 MODEL=$MODEL bash run_pi05.sh)"
+echo "완료. 로봇 실행: bash pi05/run_pi05.sh  (모델이 다른 곳이면 MODEL=$MODEL bash pi05/run_pi05.sh)"

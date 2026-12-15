@@ -4,7 +4,7 @@
 높이가 있는 팔이 화면에서 서로 다르게 옮겨지기 때문이다 (시차). 그래서 두 층으로 나눠 따로 변환한 뒤 합친다.
   H      바닥 층 (큐브·종이·바구니 바닥). calib_view.py cubes 로 구한다
   H_arm  팔 층 (보라색 팔 영역).           calib_view.py record + fit 으로 구한다
-H_arm 이 없으면 화면 전체에 H 하나만 적용한다. view_warp.json 이 있으면 lerobot_trt.py / align_camera.py 가 자동 적용.
+H_arm 이 없으면 화면 전체에 H 하나만 적용한다. view_warp.json 이 있으면 common/lerobot_trt.py / align_camera.py 가 자동 적용.
 
   VIEW_WARP=none   적용 끄기          VIEW_WARP=<경로>   다른 json 사용
 """

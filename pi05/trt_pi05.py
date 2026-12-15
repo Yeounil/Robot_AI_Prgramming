@@ -1,7 +1,7 @@
 """π0.5 의 행동 다듬기 한 단계(행동 생성기 18층)를 TensorRT 엔진으로 바꾼다.
 
 - π0.5 추론 = 영상 인코더 + 언어 모델 앞부분(청크당 1번) + 행동 다듬기(청크당 10번). 다듬기는 계산량은 작은데 연산 수가 많아
-  PyTorch 에서는 호출 오버헤드가 시간을 먹는다. 이 부분만 엔진 하나로 묶는다. 앞부분은 PyTorch 그대로 둔다.
+  PyTorch 에서는 호출 오버헤드가 시간을 먹는다. 다듬기 한 단계를 엔진 하나로 묶는다 (영상·앞부분 엔진은 아래).
 - 엔진 입력: x_t (1, chunk, 32) fp32, time_emb (1, W) fp32, cos/sin (1, chunk, 256), K/V (층수, 1, 1, P, 256) = 앞부분이 남긴 캐시.
   P(영상+언어 토큰 수)는 가변. 출력: v_t (1, chunk, 32) fp32.
 - 정규화 층(adaRMS)은 원본처럼 fp32, 나머지는 fp16. --attn fp32 면 attention 의 softmax 도 fp32 로 계산한다.
@@ -24,6 +24,7 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "common"))     # trt_act.py (TensorRT 공통 도구)
 sys.path.insert(0, HERE)
 VISION_KEYS = ("vision_tower", "multi_modal_projector")
 EXPERT_KEYS = ("gemma_expert", "action_in_proj", "action_out_proj", "time_mlp_in", "time_mlp_out")

@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Diffusion Policy + TensorRT 로 실물 SO-101 실행. 아래 변수만 자기 환경에 맞게 고친다.
-#   bash run_robot.sh                       # 기본: TensorRT + DDIM 10
-#   TRT_STEPS=20 bash run_robot.sh          # DDIM 20 (조금 더 정확, 조금 느림)
-#   TRT_ENCODER_FP16=1 bash run_robot.sh    # 이미지 인코더도 fp16 (원본 해상도 모델이면 권장)
-#   TRT_DISABLE=1 bash run_robot.sh         # TensorRT 없이 원본 PyTorch (비교용)
+#   bash diffusion/run_diffusion.sh                       # 기본: TensorRT + DDIM 10
+#   TRT_STEPS=20 bash diffusion/run_diffusion.sh          # DDIM 20 (조금 더 정확, 조금 느림)
+#   TRT_ENCODER_FP16=1 bash diffusion/run_diffusion.sh    # 이미지 인코더도 fp16 (원본 해상도 모델이면 권장)
+#   TRT_DISABLE=1 bash diffusion/run_diffusion.sh         # TensorRT 없이 원본 PyTorch (비교용)
 set -e
+[ -n "$MODEL" ] && MODEL=$(cd "$MODEL" 2>/dev/null && pwd || echo "$MODEL")   # 상대 경로는 실행한 위치 기준
 cd "$(dirname "$0")"
 
-MODEL=model/Final_cube_diffusion
+MODEL=${MODEL:-../model/Final_cube_diffusion}   # <저장소>/model/Final_cube_diffusion
 ROBOT_PORT=/dev/ttyACM1        # lerobot-find-port 로 확인한 팔로워암 포트
 ROBOT_ID=my_follower           # 캘리브레이션할 때 쓴 --robot.id
 TASK="Grab and Move all cubes"
@@ -23,10 +24,10 @@ ROBOT_ARGS=(--robot.type=so101_follower --robot.port="$ROBOT_PORT" --robot.id="$
 
 if command -v lerobot-rollout >/dev/null 2>&1; then
   # LeRobot 에 lerobot-rollout 이 있으면 정책 실행은 이쪽 (0.6.1 은 record 가 데이터 수집 전용)
-  python lerobot_trt.py rollout --strategy.type=base --policy.path="$MODEL" "${ROBOT_ARGS[@]}" \
+  python ../common/lerobot_trt.py rollout --strategy.type=base --policy.path="$MODEL" "${ROBOT_ARGS[@]}" \
     --task="$TASK" --duration="$DURATION" "$@"
 else
-  python lerobot_trt.py record --policy.path="$MODEL" "${ROBOT_ARGS[@]}" \
+  python ../common/lerobot_trt.py record --policy.path="$MODEL" "${ROBOT_ARGS[@]}" \
     --dataset.repo_id=local/eval_final_cube --dataset.single_task="$TASK" \
     --dataset.num_episodes=1 --dataset.episode_time_s="$DURATION" --dataset.push_to_hub=false "$@"
 fi

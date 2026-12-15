@@ -1,190 +1,185 @@
-# Diffusion Policy TensorRT 가속
+# SO-101 색깔 큐브 옮기기: π0.5 · Diffusion Policy 학습과 추론 가속
 
-LeRobot으로 학습한 Diffusion Policy 체크포인트(`config.json` + `model.safetensors`)를 그대로 쓴다. 재학습이나 LeRobot 버전 변경은 필요 없다. 바꾸는 것은 두 가지다.
+로봇제어인공지능 텀 프로젝트 **Task 3**의 코드다.
 
-1. **UNet → TensorRT fp16 엔진.** 추론 시간의 대부분이 UNet이다. 청크 하나를 만들 때 디노이징 단계 수만큼 반복 호출되기 때문이다.
-2. **디노이징 DDPM 100스텝 → DDIM 10스텝.** 재학습 없이 추론할 때만 바꾸는 설정이다.
+> **과제:** 색깔 큐브 5개를 바구니에서 종이 위로 옮기는 Task
+> 2.5 cm 큐브 빨·주·노·초·파 하나씩, 바구니(로봇 왼쪽)에서 A4 용지(로봇 오른쪽)로 옮긴다. 큐브 위치와 옮기는 순서는 자유다. 실물 SO-101로 평가하며 5개를 모두 옮긴 시간으로 순위를 매긴다.
 
-이미지 인코더(ResNet18)는 청크당 한 번, 수 ms라서 PyTorch로 둔다.
+## 한눈에 보기
 
-## 측정 결과 (RTX 5060 8GB, Windows, `Final_cube_diffusion`)
+| 항목 | 내용 |
+|---|---|
+| 최종 모델 | **π0.5** (LeRobot `pi05`, `lerobot/pi05_base` 미세조정) |
+| 데이터 | 직접 원격 조종으로 녹화한 시연 62개, 57,255 프레임 (30 fps, 약 32분) |
+| 학습 | H200 서버 (GPU 35 GB 할당, RAM 10 GB 한도), 20,000 스텝, 배치 8, bf16 |
+| 추론 속도 | 행동 50개(1.67초 분량) 생성에 **349 ms → 89 ms** (RTX 5060 8 GB, 출력은 원본과 같은 수준) |
+| 함께 만든 것 | Diffusion Policy TensorRT 가속 (1349 ms → 27 ms), 카메라·관절 보정 도구 |
 
-| 설정 | 청크 1개 생성 | 시연 대비 관절 오차 (에피소드 3개 평균, 도) |
+## 폴더 구성
+
+```
+.
+├── pi05/                        π0.5 (최종 모델)
+│   ├── train_pi05_lowmem.py     RAM 10 GB 서버에서 학습하기 위한 lerobot-train 래퍼
+│   ├── pi05_fast.py             저메모리 로딩 + 가벼운 추론 경로 (실행기가 불러 쓴다)
+│   ├── trt_pi05.py              TensorRT 엔진 3개 빌드(build) · 속도/오차 측정(bench) · 런타임
+│   ├── setup_pi05.sh            실행 PC에서 한 번: 패키지 설치 → 엔진 빌드 → 측정 (Ubuntu)
+│   └── run_pi05.sh              실물 로봇 실행 (Ubuntu)
+├── diffusion/                   Diffusion Policy
+│   ├── trt_diffusion.py         UNet TensorRT 엔진 빌드(build) · 검증(check) · 런타임
+│   ├── bench_compare.py         원본 LeRobot과 속도 비교 (로봇 없음)
+│   ├── setup_diffusion.sh       실행 PC에서 한 번: TensorRT 설치 → 엔진 빌드 → 검증 (Ubuntu)
+│   └── run_diffusion.sh         실물 로봇 실행 (Ubuntu)
+├── common/                      모든 모델이 같이 쓰는 것
+│   ├── lerobot_trt.py           lerobot-rollout / record / replay 실행기 (모델 종류를 보고 가속을 끼워 넣음)
+│   ├── run_robot.ps1            Windows 실행기 (Diffusion · ACT · π0.5 자동 판별)
+│   └── trt_act.py               ACT 엔진 + TensorRT 공통 도구 (pi05가 일부 사용)
+├── tools/                       실물 환경을 학습 환경에 맞추는 도구
+│   ├── align_camera.py          카메라 구도·작업대 배치를 학습 화면에 겹쳐 맞추기
+│   ├── calib_view.py, view_warp.py   위 카메라 시점 보정값 만들기 · 적용
+│   ├── tune_offsets.py          녹화 재생 중 잡는 순간마다 멈추고 관절 보정값 맞추기
+│   ├── assist.py, recover.py    ACT 보조: 큐브 쪽으로 잡는 자세 보정 · 놓치면 팔 들고 다시 시도
+│   ├── debug_rec.py             모델이 본 화면·상태·명령 기록
+│   └── ref/                     학습 데이터 기준 화면, 큐브 자리, 잡기 기하 모델
+└── model/                       학습된 모델 폴더를 두는 곳 (git에는 올리지 않음)
+```
+
+학습된 가중치(π0.5 약 14 GB), TensorRT 엔진, 토크나이저 사본, 보정값 json은 git에 넣지 않았다.
+
+## 진행 과정
+
+1. **ACT, Diffusion Policy.** 처음에는 두 모델을 학습했다. 데이터셋 영상으로 재생해 보면 잘 맞았지만, 실물 로봇에서는 큐브가 아닌 빈 곳을 집었다.
+2. **원인 찾기.** 카메라 구도(`align_camera.py`), 위 카메라 시점(`calib_view.py`), 관절 보정(`tune_offsets.py`)을 하나씩 맞춰 가며 원인을 좁혔다. 결정적인 것은 영상을 바꿔 넣는 실험이었다. 위 카메라 영상을 다른 장면으로 바꾸면 행동이 약 6° 변했지만, 그리퍼 카메라 영상을 바꾸면 약 0.5°만 변했다. 학습 데이터의 큐브는 거의 항상 바구니 안 2열×3행 자리에 있었다. 즉 모델은 큐브를 보고 따라간 것이 아니라 위 카메라 장면과 동작을 외운 상태였다.
+3. **π0.5로 전환.** 시연 60여 개로는 위치 일반화를 배우기 어렵다고 보고, 대규모 로봇 데이터로 사전학습된 비전-언어-행동 모델 π0.5를 미세조정했다.
+4. **추론 가속.** π0.5는 36억 파라미터라 8~12 GB GPU에서는 느리고 메모리가 빠듯하다. 모델을 세 부분으로 나눠 TensorRT 엔진으로 바꿨다.
+
+## 데이터셋
+
+| 항목 | 값 |
+|---|---|
+| 수집 | 리더 암으로 팔로워 SO-101을 원격 조종 (50 + 15 + 5 = 70 에피소드) |
+| 정제 후 | **62 에피소드, 57,255 프레임** (Hugging Face `Yeounil/final_cube_smolvla`, 비공개) |
+| 제외 기준 | 사람이 개입해 실패한 1개, 큐브를 놓쳤다가 다시 잡은 7개. 시작·끝의 정지 구간과 사람 손이 보이는 구간은 잘라 냄 |
+| 입력 | 카메라 2대 480×640 (위 카메라, 그리퍼 카메라), 관절 6개 |
+| 지시문 | `Pick up all the cubes from the basket and place them on the white paper.` |
+
+> **카메라 이름 주의.** 녹화 데이터는 `observation.images.overhead`에 **그리퍼** 카메라, `observation.images.wrist`에 **위** 카메라가 들어 있다(이름이 반대). 실행 스크립트는 모두 이 순서로 카메라를 연결한다.
+
+## π0.5 학습
+
+```bash
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python pi05/train_pi05_lowmem.py \
+  --dataset.repo_id=Yeounil/final_cube_smolvla --dataset.image_transforms.enable=true \
+  --policy.type=pi05 --policy.pretrained_path=lerobot/pi05_base --policy.dtype=bfloat16 \
+  --policy.device=cuda --policy.push_to_hub=false --policy.gradient_checkpointing=true \
+  --policy.freeze_vision_encoder=true --batch_size=8 --num_workers=2 --steps=20000 \
+  --save_freq=2000 --log_freq=50 --output_dir=outputs/pi05_final_cube --job_name=pi05_final_cube
+```
+
+- **학습 범위.** 영상 인코더(SigLIP)는 고정하고, 언어 모델(Gemma 2B)과 행동 생성기(Gemma 300M)를 학습했다.
+- **나머지 설정.** LeRobot pi05 기본값을 그대로 썼다. AdamW lr 2.5e-5, warmup 후 cosine 감소, 상태·행동 분위수 정규화, chunk 50이다. 영상 증강은 밝기·대비·채도·색조·선명도·작은 회전/이동 중 최대 3개를 무작위로 적용했다.
+
+### `train_pi05_lowmem.py`가 하는 일
+
+학습 서버는 GPU를 35 GB 쓸 수 있었지만, 프로세스의 RAM 한도가 10 GB였다. pi05는 float32 기준 14.5 GB다. LeRobot은 모델을 CPU에서 만든 뒤 가중치 파일을 CPU로 한 벌 더 읽으므로 RAM이 순간적으로 약 30 GB 필요하다. 그래서 학습이 시작도 못 하고 `Killed`로 끝났다.
+
+이 파일은 LeRobot 소스를 고치지 않는다. LeRobot 함수 3개를 바꿔 끼운 뒤 원래 `lerobot-train`을 그대로 실행한다.
+
+| 바꾼 함수 | 원래 동작 | 바꾼 동작 |
+|---|---|---|
+| `PI05Policy.from_pretrained` | CPU에서 모델 생성 → 파일을 CPU로 읽어 복사 | 생성하는 동안만 기본 장치를 GPU로 바꾸고, 파일도 GPU로 바로 읽음. 모델 전체의 CPU 사본이 생기지 않음 |
+| `save_model_as_safetensor` | 모델 전체를 CPU로 모은 뒤 저장 | 헤더를 먼저 쓰고 텐서를 하나씩 CPU로 옮겨 이어 씀. RAM은 가장 큰 텐서 하나(약 1 GB)만큼 사용 |
+| `save_optimizer_state` | AdamW 상태(모델의 약 2배)를 저장 | 저장하지 않음. 대신 `--resume` 이어 학습은 불가 (추론용 모델은 정상 저장) |
+
+GPU 35 GB에서는 배치 32가 메모리 부족으로 실패했다. 배치 8, gradient checkpointing, 영상 인코더 고정으로 맞췄다.
+
+## π0.5 추론 가속
+
+청크 하나를 만드는 과정은 세 단계다. ① 카메라 2장을 영상 인코더에 통과시킨다. ② 영상 토큰, 지시문, 상태를 언어 모델에 통과시켜 KV 캐시를 만든다(앞부분). ③ 행동 생성기를 10번 반복해 노이즈를 행동 50개로 다듬는다. 가장 무거운 것은 ②였다.
+
+| 단계 | 내용 | 청크 1개 | 원본 대비 출력 차이 (평균 / 최대) |
+|---|---|---|---|
+| 0 | LeRobot 기본 구현 (bf16) | 349 ms | 기준 |
+| 1 | 지시문 패딩 토큰 제거 (200칸 → 실제 길이) | 326 ms | 0.0011 / 0.024 (32차원) |
+| 2 | 저메모리 로딩 + 가벼운 추론 경로 | 270 ms | 0.0021 / 0.015 |
+| 3 | + 다듬기 단계 TensorRT 엔진 | 154 ms | 0.0023 / 0.013 |
+| 4 | + 영상 인코더 TensorRT 엔진 | 142 ms | 0.0013 / 0.013 |
+| 5 | + 언어 모델 앞부분 TensorRT 엔진 | 113 ms | 0.0024 / 0.028 |
+| 6 | + 시간 조건 미리 계산 (제어 루프 안 측정) | 95~97 ms | 0.0023 / 0.028 |
+| **최종** | **벤치마크 (`trt_pi05.py bench`)** | **89 ms** | **0.0025 / 0.0077** |
+
+RTX 5060 8 GB, Windows에서 측정했다. 차이는 관절 6개 기준이다. 비교하자면 같은 계산을 순서만 바꿔도 평균 0.0018, 최대 0.011 차이가 난다.
+
+- **저메모리 로딩.** 빈 모델 뼈대를 만든 뒤 safetensors에서 텐서를 하나씩 읽어 bf16으로 GPU에 넣는다. 단어 표(1 GB)는 CPU에 둔다. 파일을 mmap하지 않는다. Linux가 RAM보다 큰 파일의 매핑을 거부하기 때문이다. GPU 5.86 GB, 로딩 약 10초.
+- **가벼운 추론 경로.** 패딩을 없애 마스크가 필요 없어졌다. 그래서 Gemma 층을 SDPA로 직접 도는 짧은 루프로 바꿨다. 카메라 2장은 한 번에 인코딩하고, KV 캐시는 다듬기 10회가 같이 쓴다.
+- **다듬기 엔진.**
+  - 행동 생성기 18층 한 단계를 fp16 엔진으로 만들었다.
+  - 정규화 층은 fp32로 둔다. 내부 값이 최대 약 604까지 커져 fp16으로 제곱하면 넘치기 때문이다(시도 시 평균 오차 0.63).
+  - 시간 조건(adaRMS)은 다듬기 시각 10개에 대해 미리 계산해 둔다.
+  - 결과: 다듬기 10회 전체 24.6 → 4.2 ms.
+- **영상 엔진.**
+  - SigLIP 27층을 엔진으로 만들고 LayerNorm은 fp32로 둔다. 21~28 → 9 ms.
+  - 처음 붙였을 때는 오히려 느려졌다(176 ms). 엔진이 대신하는 층의 PyTorch 가중치까지 GPU에 올라가 8 GB를 넘었기 때문이다. 그런 층은 처음부터 GPU에 올리지 않게 바꿨다.
+- **앞부분 엔진.** Gemma 2B 18층을 엔진으로 만들었다(약 3.6 GB). 입력 토큰 수는 가변 축으로 두고, 잔차는 fp32로 유지하며, 다듬기에 필요한 K·V만 내보낸다.
+- **메모리.** 엔진 3개를 쓰면 PyTorch 쪽 GPU 메모리는 1.53 GB다. 제어 루프 전체는 약 6.4 GB를 쓴다(화면 출력 약 0.7 GB 포함).
+- **다듬기 횟수는 10회를 유지했다.** 50회 결과와 비교한 평균 차이는 10회 0.027, 5회 0.048, 2회 0.079다. 엔진을 붙인 뒤 10회 전체가 약 4 ms라 줄여도 아낄 시간이 거의 없다.
+- **Linux 확인 (WSL Ubuntu, RTX 5060).** PyTorch만 쓰면 204 ms, 다듬기·영상 엔진을 쓰면 127 ms다. 앞부분 엔진은 WSL의 RAM 7 GB로는 빌드하지 못했다. 빌드에 RAM 약 10 GB가 필요하다.
+
+## Diffusion Policy 추론 가속
+
+LeRobot으로 학습한 체크포인트를 그대로 쓴다. 바꾼 것은 두 가지다. UNet을 TensorRT fp16 엔진으로 바꿨고, 디노이징을 DDPM 100스텝에서 DDIM 10스텝으로 줄였다(재학습 없음).
+
+| 설정 (RTX 5060, `Final_cube_diffusion` 240×320) | 청크 1개 | 시연 대비 관절 오차 (°) |
 |---|---|---|
 | PyTorch, DDPM 100 (원래 설정) | 1349 ms | 0.95 |
 | TensorRT, DDPM 100 | 215 ms | 0.95 |
 | PyTorch, DDIM 10 | 141 ms | 1.29 |
 | **TensorRT, DDIM 10 (기본)** | **27 ms** | **1.29** |
 
-- TensorRT fp16과 PyTorch의 출력 차이는 0.2% 이하다. 데이터셋 영상으로 잰 행동 오차는 소수 둘째 자리까지 같았다.
-- 청크 하나는 32스텝, 30 fps 기준 1.07초 분량이다. DDIM 10이면 한 프레임(33 ms) 안에 다음 청크가 나와서 로봇이 멈칫하지 않는다.
+- TensorRT fp16과 PyTorch의 UNet 출력 차이는 0.2% 이하다.
+- 원본 해상도(480×640) 모델은 33.7 ms다. 이미지 인코더까지 fp16으로 돌리면(`TRT_ENCODER_FP16=1`) 30.9 ms다.
 
-## 폴더 구성
+## 실행 방법
 
-```
-diffusion_tensorrt/
-├── model/Final_cube_diffusion/   학습된 Diffusion 체크포인트 (git 에는 안 올라감)
-├── setup_build.sh                실행 PC 에서 한 번: TensorRT 설치 → 엔진 빌드 → 검증
-├── run_robot.sh                  실물 로봇 실행 (포트·카메라 변수만 수정)
-├── run_robot.ps1                 같은 동작의 Windows(PowerShell) 버전
-├── trt_diffusion.py              엔진 빌드(build)·검증(check)·런타임(enable_trt)
-├── lerobot_trt.py                lerobot-rollout / lerobot-record 실행기
-├── bench_compare.py              로봇 없이 원본 LeRobot 대비 속도 비교
-├── setup_pi05.sh                 π0.5: 실행 PC 에서 한 번 (패키지 설치 → 엔진 3개 빌드 → 측정)
-├── run_pi05.sh                   π0.5: 실물 로봇 실행 (Ubuntu)
-├── pi05_fast.py                  π0.5: 저메모리 로딩 + 가벼운 추론 경로
-├── trt_pi05.py                   π0.5: 엔진 빌드(build)·측정(bench)·런타임
-├── trt_act.py                    ACT: 엔진 빌드·검증·런타임
-├── align_camera.py               카메라 구도·작업대 배치를 학습 화면과 맞추는 실시간 도구
-└── ref/                          학습 데이터 첫 프레임 (위/그리퍼 카메라)
-```
+모든 명령은 **저장소 최상위**에서 실행한다. 학습된 모델 폴더(`config.json`, `model.safetensors`, 전후처리기 json이 든 `pretrained_model/`의 내용)는 `model/` 아래에 둔다. 다른 곳에 있으면 경로를 인자로 준다.
 
-## 실행 PC (Ubuntu 22.04, conda `lerobot`, PyTorch 2.9.1 cu128)에서 할 일
+TensorRT 엔진은 빌드한 GPU와 TensorRT 버전에서만 동작한다. 로봇을 돌릴 PC에서 한 번 빌드해야 하며, 결과물은 `<모델>/trt/`에 생긴다.
 
-이 폴더를 통째로 실행 PC에 복사한다. 그다음 아래 순서대로 진행한다.
-
-### 1. 설치·엔진 빌드·검증 (한 번만, 2~5분)
+### π0.5, Ubuntu (예: RTX 4070 12 GB, Ubuntu 24.04)
 
 ```bash
-conda activate lerobot
-cd diffusion_tensorrt
-bash setup_build.sh            # 원본 대비 속도표까지 보려면: bash setup_build.sh --bench
+conda activate lerobot                       # LeRobot 0.6.1 을 설치한 환경
+bash pi05/setup_pi05.sh model/pi05_final     # 한 번만: 설치 → 엔진 3개 빌드 → 측정 (로봇은 움직이지 않음)
+
+lerobot-find-port                            # 팔로워암 포트
+lerobot-find-cameras opencv                  # 카메라 번호 (어느 쪽이 그리퍼/위 카메라인지 사진으로 확인)
+
+ROBOT_PORT=/dev/ttyACM1 GRIPPER_CAM=/dev/video2 TOP_CAM=/dev/video0 MODEL=model/pi05_final bash pi05/run_pi05.sh
 ```
 
-- `pip install tensorrt-cu12 onnx`만 추가로 설치한다. torch와 lerobot 버전은 건드리지 않는다.
-- 엔진은 빌드한 GPU와 TensorRT 버전에서만 동작한다. 그래서 반드시 로봇을 돌릴 PC에서 만든다. 결과물은 `model/Final_cube_diffusion/trt/unet_fp16.engine`이다.
-- `UNet 1회 출력 상대오차`가 0.01 이하이면 정상이다.
+`setup_pi05.sh`가 하는 일은 다음과 같다.
 
-### 2. 로봇 실행
+1. `accelerate`, `onnx`, `tensorrt-cu12/13`이 없으면 설치한다. torch와 lerobot은 건드리지 않는다.
+2. 환경의 transformers가 5.4~5.5가 아니면 `pi05/_tf55/`에만 5.5를 따로 설치한다.
+3. 토크나이저를 `pi05/paligemma_tokenizer/`에 준비한다. 원본 `google/paligemma-3b-pt-224`는 승인제다. 승인이 없으면 다른 PC의 이 폴더(17 MB)를 복사한다.
+4. 엔진 3개를 각각 별도 프로세스로 빌드한다. 앞부분 엔진이 RAM 부족으로 실패하면 경고만 내고, 그 부분은 PyTorch로 돈다.
+5. PyTorch와 엔진 조합별로 청크 시간과 출력 차이를 출력한다. 차이 평균이 0.01을 넘는 엔진은 쓰지 않는다.
 
-`run_robot.sh` 위쪽의 변수를 자기 환경에 맞게 고친 뒤 실행한다. 고칠 변수는 포트, `robot.id`, 카메라 장치 번호, 작업 시간이다.
-
-```bash
-bash run_robot.sh
-```
-
-- 실행할 명령은 스크립트가 고른다. `lerobot-rollout`이 있으면 그것을 쓰고, 없으면 `lerobot-record`를 쓴다. LeRobot 0.6.1부터 정책 실행은 rollout이 맡는다.
-- 실행 로그에 `[trt_diffusion] UNet → TensorRT (unet_fp16.engine), DDIMScheduler 10 steps`가 보이면 TensorRT가 적용된 것이다.
-- **카메라 이름 주의:** 학습 데이터는 `overhead`에 그리퍼 카메라, `wrist`에 위쪽 카메라가 녹화되어 있다. 스크립트도 이 순서로 연결한다.
-- 직접 명령을 쓰고 싶다면, 평소 명령 앞에 `python lerobot_trt.py rollout`(또는 `record`)을 붙이면 된다. 나머지 인자는 그대로다.
-
-### 옵션 (환경변수)
+`run_pi05.sh` 변수는 앞에 붙여 바꾼다. 뒤에 붙인 인자는 `lerobot-rollout`으로 그대로 전달된다.
 
 | 변수 | 기본 | 설명 |
 |---|---|---|
-| `TRT_SCHEDULER` | `DDIM` | `DDPM`으로 바꾸면 학습 설정 그대로 실행 (215 ms, 조금 더 정확) |
-| `TRT_STEPS` | 10 (DDPM이면 100) | 디노이징 단계 수. 정확도를 조금 올리려면 DDIM 20 |
-| `TRT_ENGINE` | `<policy.path>/trt/unet_fp16.engine` | 엔진 경로 직접 지정 |
-| `TRT_ENCODER_FP16` | `0` | `1`이면 이미지 인코더(ResNet18)도 fp16 autocast로 실행. 원본 480×640 모델에서 인코더가 10.1 → 7.1 ms (RTX 5060) |
-| `TRT_DISABLE` | – | `1`이면 TensorRT 없이 원래 PyTorch로 실행 (비교용) |
-
-예: `TRT_STEPS=20 bash run_robot.sh` / `TRT_DISABLE=1 bash run_robot.sh`
-
-## Windows PC 에서 실행 (연구실 사전 시연용)
-
-WSL2 는 쓰지 않는다. 기본 WSL2 커널에 USB 카메라 드라이버(UVC)가 없어서 카메라가 안 잡힌다. Windows 에 바로 설치한 LeRobot 가상환경을 쓴다.
-
-```powershell
-# 1. 한 번만: TensorRT 설치 (torch 가 cu130 이면 cu13, cu12x 이면 cu12) → 엔진 빌드 → 검증
-uv pip install --python <venv>\Scripts\python.exe tensorrt-cu13 onnx "diffusers>=0.27,<0.40"
-<venv>\Scripts\python.exe trt_diffusion.py build model\Final_cube_diffusion
-<venv>\Scripts\python.exe trt_diffusion.py check model\Final_cube_diffusion
-
-# 2. 포트·카메라 번호 확인
-lerobot-find-port
-lerobot-find-cameras opencv      # outputs\captured_images 사진으로 어느 번호가 그리퍼/위 카메라인지 확인
-
-# 2-1. 카메라 구도·바구니·A4 위치를 학습 화면에 맞추기 (로봇 안 움직임, 초록 윤곽선 = 학습 화면)
-<venv>\Scripts\python.exe align_camera.py --top 0 --gripper 1
-
-# 2-2. 녹화 재생이 큐브 옆을 집으면: 관절 보정값 맞추기 (로봇이 움직임. 먼저 align_camera.py --episode 40 으로 큐브 배치를 똑같이)
-<venv>\Scripts\python.exe tune_offsets.py --episode 40      # 잡는 순간마다 멈춤 → p/l/e/w/r <각도> 로 조정 → s 저장
-<venv>\Scripts\python.exe lerobot_trt.py replay --robot.type=so101_follower --robot.port=COM4 --robot.id=my_follower --dataset.repo_id=Yeounil/final_cube_act --dataset.root=..\datasets\final_cube_act --dataset.episode=40   # 보정값 적용 재생으로 확인
-
-# 3. 실행 (값은 인자로 넘긴다)
-powershell -ExecutionPolicy Bypass -File run_robot.ps1 -Port COM5 -GripperCam 1 -TopCam 0
-powershell -ExecutionPolicy Bypass -File run_robot.ps1 -DryRun   # 실행할 명령만 출력
-```
-
-- 기본 모델은 `..\model\pretrained_model`(원본 480×640)이고 이미지 인코더는 fp16 이다 (RTX 5060 청크 33.7 → 30.9 ms, 정확도 동일). 다른 모델은 `-Model <폴더>` (모델마다 엔진을 따로 build).
-- 옵션: `-Steps 20`, `-Scheduler DDPM`, `-EncoderFp32`, `-NoTrt`, `-Duration 120`. 나머지 lerobot-rollout 인자는 뒤에 붙이면 그대로 전달된다.
-- 카메라는 DirectShow(`backend: 700`)와 `MJPG` 로 연다. 기본값인 MSMF 는 카메라를 여는 데 수십 초가 걸리는 경우가 있다.
-- 캘리브레이션: 같은 로봇 팔이면 리눅스 PC 의 `~/.cache/huggingface/lerobot/calibration/robots/so_follower/my_follower.json` 을 Windows 의 `%USERPROFILE%\.cache\huggingface\lerobot\calibration\robots\so_follower\` 에 복사하면 다시 할 필요가 없다.
-- 노트북이면 전원을 연결하고 고성능 모드로 둔다.
-- 관절 보정값(`joint_offsets.json`)이 있으면 `run_robot.ps1` 과 `lerobot_trt.py` 가 자동 적용한다 (`-NoOffsets` 로 끔). 녹화 때와 다른 캘리브레이션을 보정한다: 로봇 명령 = 모델 출력 + 보정값, 모델이 보는 상태 = 읽은 값 - 보정값. 팔마다 다르므로 git 에는 올리지 않는다.
-
-## π0.5 (pi05) 실행: 8~12GB GPU 용 최적화
-
-π0.5 는 36억 파라미터라 그대로는 RAM 약 30GB, GPU 8GB 이상이 필요하고 청크 하나에 0.33초가 걸린다. `pi05_fast.py` 와 `trt_pi05.py` 가 이를 줄인다. Ubuntu 는 `setup_pi05.sh` → `run_pi05.sh`, Windows 는 `run_robot.ps1` 로 실행한다.
-
-| 항목 | 내용 | 효과 (RTX 5060 8GB 실측) |
-|---|---|---|
-| 로딩 | 가중치를 텐서 하나씩 GPU 로 바로 올림 | RAM 30GB → 약 2GB, 로딩 12초 |
-| 정밀도 | 12GB 이상: LeRobot 과 같은 dtype / 8GB: 전부 bf16 (자동, `-Pi05Precision` 으로 지정) | GPU 6.9 → 5.9GB, 출력 차이는 잡음 수준 |
-| 단어 표 | bf16 모드에서는 1GB 짜리 표를 CPU 에 둠 | GPU −1GB |
-| 패딩 제거 | 200칸으로 채운 언어 토큰의 빈 칸을 잘라 냄 (결과 같음) | 349 → 326 ms |
-| 가벼운 추론 경로 | 영상 일괄 인코딩, 마스크·캐시 복사 제거 (계산식 같음) | 326 → 270 ms |
-| 다듬기 TensorRT | 행동 생성기 18층을 엔진 하나로 (`trt_pi05.py build`) | 270 → 153 ms (다듬기 1회 17 → 6 ms) |
-| 영상 인코더 TensorRT | SigLIP 27층 + 투영층을 엔진으로 (같은 build 가 함께 만든다) | 153 → 142 ms (영상 21 → 9 ms) |
-| 언어 앞부분 TensorRT | Gemma 2B 18층을 엔진으로 (3.6GB, 잔차·정규화는 fp32) | 142 → 113 ms (앞부분 70 → 41 ms) |
-| 시간 조건 분리 | 다듬기 엔진 안의 시간 조건 계산(시각에만 의존)을 밖에서 한 번만 계산 | 113 → 95 ms (다듬기 1회 6.2 → 4.2 ms), 엔진 1052 → 600MB |
-| 예열 | 첫 추론(약 1초)을 로봇이 움직이기 전에 미리 치름 | 첫 청크 지연 제거 |
-
-원본 정밀도 대비 출력 차이(정규화 단위, 값 범위 ±1, 관절 6개): 엔진 3개 전부 적용 시 평균 0.0023, 최대 0.028. 같은 계산을 순서만 바꿔도 평균 0.0018, 최대 0.011 이 나오므로 반정밀도 잡음 수준이다. 다듬기 횟수를 10 → 5 로 줄이면 평균 0.012, 최대 0.11 로 커지므로 기본은 10회 그대로 둔다.
-
-### Ubuntu 에서 실행 (RTX 4070, Ubuntu 24.04)
-
-준비물: 이 폴더, 학습된 모델 폴더(`config.json`, `model.safetensors`, `policy_*.json` 등이 든 `pretrained_model` 폴더의 내용), 토크나이저.
-
-```bash
-# 0. 코드와 모델 가져오기
-git clone -b diffusion-tensorRT https://github.com/Yeounil/Robot_AI_Prgramming.git   # 이미 있으면 git pull
-cd Robot_AI_Prgramming
-mkdir -p ../model/pi05_final        # 학습 서버의 outputs/pi05_final_cube/checkpoints/<스텝>/pretrained_model/ 내용을 여기에 복사
-#    (다른 위치에 두었으면 아래 명령에 그 경로를 준다)
-
-# 1. 한 번만 (모델·GPU 가 바뀌면 다시): 설치 → 엔진 빌드 → 측정. 로봇은 움직이지 않는다. 약 5~10분, 디스크 5GB
-conda activate lerobot              # LeRobot 을 설치한 환경 (venv 면 source .../bin/activate)
-bash setup_pi05.sh ../model/pi05_final
-
-# 2. 포트·카메라 확인
-lerobot-find-port
-lerobot-find-cameras opencv
-
-# 3. 실행 (값은 앞에 붙이거나 run_pi05.sh 위쪽 변수를 고친다)
-ROBOT_PORT=/dev/ttyACM1 GRIPPER_CAM=/dev/video2 TOP_CAM=/dev/video0 bash run_pi05.sh
-DURATION=60 REC=1 bash run_pi05.sh                  # 모델이 본 화면·명령을 rec/ 에 저장
-bash run_pi05.sh --policy.n_action_steps=25         # 25스텝마다 다시 보고 계획 (기본 50)
-RTC=1 bash run_pi05.sh                              # 추론을 뒤에서 돌려 멈춤 없이 이어 붙임
-```
-
-`setup_pi05.sh` 가 하는 일
-
-1. LeRobot·torch·GPU 를 출력한다. LeRobot 이 0.6.1 미만이면 경고한다 (`pip install -U "lerobot[pi]==0.6.1"`).
-2. `accelerate`, `onnx`, `tensorrt-cu12`(torch 가 cu13 이면 `-cu13`)가 없으면 설치한다. torch 와 lerobot 은 건드리지 않는다.
-3. 환경의 transformers 가 5.4~5.5 가 아니면 `_tf55/` 폴더에만 5.5 를 설치한다. 실행기가 pi05 모델일 때만 이 폴더를 쓴다.
-4. 토크나이저를 확인한다. `paligemma_tokenizer/` 가 없으면 내려받기를 시도하고, 승인이 없어 실패하면 방법을 안내한다.
-   가장 쉬운 방법은 다른 PC 의 `diffusion_tensorrt/paligemma_tokenizer` 폴더(17MB)를 복사해 오는 것이다.
-5. 엔진 3개를 만든다: `<모델>/trt/pi05_step_fp16.engine`(다듬기), `pi05_vision_fp16.engine`(영상), `pi05_prefix_fp16.engine`(언어 앞부분).
-   언어 앞부분 엔진은 빌드 때 RAM 을 약 10GB 쓴다. RAM 이 모자라 실패하면 경고만 내고 넘어가며, 그 부분은 PyTorch 로 실행된다.
-6. `bench` 로 PyTorch / 엔진 1개 / 2개 / 3개의 청크당 시간과 출력 차이를 출력한다. 차이 평균이 0.01 을 넘으면 그 엔진은 끄고 쓴다.
-
-`run_pi05.sh` 변수
-
-| 변수 | 기본 | 설명 |
-|---|---|---|
-| `MODEL` | `../model/pi05_final` | 모델 폴더 |
+| `MODEL` | `model/pi05_final` | 모델 폴더 |
 | `ROBOT_PORT`, `ROBOT_ID` | `/dev/ttyACM1`, `my_follower` | 팔로워암 포트, 캘리브레이션 이름 |
-| `GRIPPER_CAM`, `TOP_CAM` | `/dev/video2`, `/dev/video0` | 그리퍼 카메라, 위 카메라 (학습 데이터의 `overhead`, `wrist`) |
-| `TASK` | 데이터셋 문장 | 학습 데이터와 같아야 한다 |
-| `DURATION` | 120 | 초 |
-| `STEPS` | 학습 설정(10) | 행동 다듬기 횟수 |
-| `REC=1` | – | 모델이 본 화면·관절 상태·명령을 `rec/` 에 저장 |
-| `RTC=1` | – | `--inference.type=rtc`. 다듬기·앞부분 엔진은 쓰지 않는다 (영상 엔진은 쓴다) |
-| `NO_TRT=1` | – | 엔진 없이 PyTorch 로 실행 |
-| `PYTHON` | `python` | 가상환경을 활성화하지 않고 파이썬 경로를 직접 줄 때 |
+| `GRIPPER_CAM`, `TOP_CAM` | `/dev/video2`, `/dev/video0` | 그리퍼 카메라, 위 카메라 |
+| `TASK` | 데이터셋 지시문 | 학습 데이터 문장과 같아야 한다 |
+| `DURATION` | 120 | 실행 시간(초) |
+| `STEPS` | 10 | 다듬기 횟수 |
+| `REC=1` | – | 모델이 본 화면·상태·명령을 `tools/rec/`에 저장 |
+| `RTC=1` | – | 추론을 뒤에서 돌려 끊김 없이 이어 붙임. 다듬기·앞부분 엔진은 쓰지 못해 청크당 300 ms 이상 |
+| `NO_TRT=1` | – | 엔진 없이 PyTorch로 실행 |
 
-실행 로그에 아래 세 줄이 보이면 엔진이 모두 적용된 것이다.
+실행 로그에 다음 세 줄이 보이면 엔진이 모두 적용된 것이다.
 
 ```
 [pi05] 다듬기를 TensorRT 엔진으로 실행: pi05_step_fp16.engine
@@ -192,32 +187,66 @@ RTC=1 bash run_pi05.sh                              # 추론을 뒤에서 돌려
 [pi05] 언어 모델 앞부분을 TensorRT 엔진으로 실행: pi05_prefix_fp16.engine
 ```
 
-### Windows 에서 실행
+### Diffusion Policy, Ubuntu
 
-```powershell
-# 1. 한 번만: transformers 5.5 를 옆 폴더에 설치 (가상환경의 transformers 가 5.4~5.5 가 아닐 때. 기존 환경은 건드리지 않는다)
-uv pip install --python "$env:USERPROFILE\robot_course\env\Scripts\python.exe" --target _tf55 --no-deps "transformers>=5.4,<5.6"
-# 2. 한 번만 (모델·GPU 가 바뀌면 다시): 다듬기·영상·언어 앞부분 엔진 만들기 (약 4분, 디스크 5GB). 끝에 PyTorch 와의 차이를 출력한다
-python trt_pi05.py build ..\model\pi05_final
-python trt_pi05.py bench ..\model\pi05_final          # 이 PC 에서의 청크당 시간 (로봇 없음)
-# 3. 실행
-.\run_robot.ps1 -Model ..\model\pi05_final -Rec -Duration 120
-.\run_robot.ps1 -Model ..\model\pi05_final --policy.n_action_steps=25   # 25스텝마다 다시 보고 계획 (기본 50)
-.\run_robot.ps1 -Model ..\model\pi05_final -Rtc       # 추론을 뒤에서 돌려 멈춤 없이 이어 붙임
+```bash
+conda activate lerobot
+MODEL=model/Final_cube_diffusion bash diffusion/setup_diffusion.sh            # 한 번만 (--bench 를 붙이면 원본과 속도 비교)
+MODEL=model/Final_cube_diffusion bash diffusion/run_diffusion.sh              # 포트·카메라는 스크립트 위쪽 변수
+TRT_STEPS=20 bash diffusion/run_diffusion.sh                                   # DDIM 20 (조금 더 정확, 조금 느림)
 ```
 
-### 공통
+옵션은 `TRT_SCHEDULER`(DDIM/DDPM), `TRT_STEPS`, `TRT_ENCODER_FP16=1`, `TRT_DISABLE=1`(PyTorch로 비교)이다. 로그에 `[trt_diffusion] UNet → TensorRT`가 보이면 적용된 것이다.
 
-- 토크나이저(`paligemma_tokenizer/`, 17MB)는 원본 저장소가 승인제라 git 에 올리지 않았다. PC 마다 복사하거나 승인받아 내려받는다.
-- 작업 문장은 학습 데이터와 같아야 한다. 두 실행 스크립트 모두 pi05 모델이면 데이터셋 문장을 기본값으로 쓴다.
-- 엔진이 없거나 가중치가 바뀌었으면 경고를 내고 그 부분만 PyTorch 로 돈다.
-- 엔진이 대신하는 층의 가중치는 PyTorch 쪽에 올리지 않는다. 엔진 3개를 쓰면 GPU 사용량은 약 6GB 다.
-- 다듬기 엔진의 정규화 층은 fp32 로 둔다. fp16 으로 낮추면 값이 넘쳐 출력이 깨진다 (실측 평균 오차 0.63).
-- 환경변수: `PI05_PRECISION`, `PI05_EMB`, `PI05_STEPS`, `PI05_TRT=0`, `PI05_TRT_VISION=0`, `PI05_TRT_PREFIX=0`, `PI05_KEEP_TORCH=1`, `PI05_FAST=0`, `PI05_TRIM=0`, `PI05_WARMUP=0` (`pi05_fast.py` 머리말).
+### Windows (PowerShell)
+
+WSL2는 기본 커널에 USB 카메라 드라이버(UVC)가 없어서 쓰지 않았다. Windows에 설치한 LeRobot 가상환경을 쓴다.
+
+```powershell
+# 한 번만: 엔진 빌드 (torch 가 cu13 이면 tensorrt-cu13, cu12 면 tensorrt-cu12)
+uv pip install --python <venv>\Scripts\python.exe tensorrt-cu13 onnx accelerate
+python pi05\trt_pi05.py build model\pi05_final          # π0.5 (약 4분). 끝에 PyTorch 와의 차이를 출력
+python diffusion\trt_diffusion.py build model\pretrained_model    # Diffusion
+
+# 실행 (config.json 을 보고 모델 종류를 알아서 고른다)
+powershell -ExecutionPolicy Bypass -File common\run_robot.ps1 -Model model\pi05_final -Port COM4 -GripperCam 1 -TopCam 0
+powershell -ExecutionPolicy Bypass -File common\run_robot.ps1 -Model model\pi05_final -DryRun   # 실행할 명령만 출력
+```
+
+- **π0.5에서 transformers가 5.4~5.5가 아닐 때.** `uv pip install --python <venv>\Scripts\python.exe --target pi05\_tf55 --no-deps "transformers>=5.4,<5.6"`로 따로 설치한다.
+- **주요 옵션.**
+  - 공통: `-Steps`, `-NoTrt`, `-Duration`, `-Rec`
+  - π0.5: `-Rtc`, `-Pi05Precision bf16|lerobot`
+  - Diffusion: `-Scheduler DDPM`, `-EncoderFp32`
+  - 그 밖의 lerobot-rollout 인자는 뒤에 붙이면 그대로 전달된다.
+- **카메라 백엔드.** DirectShow(`backend: 700`)와 MJPG로 연다. 기본 MSMF는 카메라를 여는 데 수십 초가 걸리기도 한다.
+
+## 실물 환경 맞추기 (`tools/`)
+
+모델은 학습 때 본 화면과 다른 장면에 약하다. 평가 자리에서 아래 순서로 맞췄다. 로봇이 움직이는 도구는 따로 표시했다.
+
+| 단계 | 명령 | 로봇 |
+|---|---|---|
+| 카메라 구도·바구니·A4 위치를 학습 화면에 겹쳐 맞추기 | `python tools/align_camera.py --top 0 --gripper 1` | 안 움직임 |
+| 위 카메라 시점 보정값 만들기 (`tools/view_warp.json`) | `python tools/calib_view.py all --episode 40` | 움직임 |
+| 녹화 재생이 큐브 옆을 집을 때 관절 보정값 맞추기 (`tools/joint_offsets.json`) | `python tools/tune_offsets.py --episode 40` | 움직임 |
+| 보정값을 적용해 녹화 재생으로 확인 | `python common/lerobot_trt.py replay --dataset.episode=40 ...` | 움직임 |
+
+보정값 json이 있으면 실행기가 자동으로 적용한다. 로봇 명령에는 모델 출력에 보정값을 더한 값을 보내고, 모델에는 읽은 값에서 보정값을 뺀 값을 준다. 끄려면 `-NoWarp`, `-NoOffsets` 또는 `VIEW_WARP=none`, `JOINT_OFFSETS=none`을 쓴다. 팔과 카메라마다 값이 달라서 git에는 올리지 않는다.
+
+## 환경과 검증 범위
+
+- **확인한 환경.**
+  - LeRobot 0.6.1, TensorRT 11.5
+  - Windows 11: RTX 5060 8 GB, torch 2.11 cu130
+  - WSL Ubuntu: 같은 GPU
+- **로봇 없이 검증.** π0.5 속도·오차는 학습 결과와 구조가 같은 `pi05_base` 가중치로 측정했다(속도는 가중치 값과 무관).
+- **LeRobot 0.6.0.** Diffusion 실행기는 `lerobot-rollout`이 없으면 `lerobot-record`로 실행한다. π0.5 경로는 0.6.1에서만 확인했다.
+- **모델이 바뀌면 엔진을 다시 빌드한다.** 엔진은 가중치에 묶여 있다. 맞지 않는 엔진은 경고를 내고 그 부분만 PyTorch로 돈다.
 
 ## 문제 해결
 
-- **`엔진을 읽지 못함`:** 다른 PC나 다른 TensorRT 버전에서 만든 엔진이다. 그 PC에서 `build`를 다시 실행한다.
-- **`ModuleNotFoundError: tensorrt`:** `conda activate lerobot` 상태에서 `pip install tensorrt-cu12`를 실행한다.
-- **`No module named diffusers`:** `pip install 'diffusers>=0.27,<0.40'`을 실행한다. Diffusion 정책 자체가 필요로 하는 패키지다. `lerobot[diffusion]`으로 설치하면 lerobot 버전이 바뀔 수 있으니 피한다.
-- **배치 크기 오류:** 엔진은 배치 1 전용이다. 실물 로봇 실행은 항상 배치 1이다.
+- **`엔진을 읽지 못함`.** 다른 PC나 다른 TensorRT 버전에서 만든 엔진이다. 그 PC에서 `build`를 다시 실행한다.
+- **`No module named diffusers`.** Diffusion 정책에 필요하다: `pip install 'diffusers>=0.27,<0.40'`. `lerobot[diffusion]`으로 설치하면 lerobot 버전이 바뀔 수 있다.
+- **π0.5 GPU 메모리 부족.** 다른 프로그램이 GPU를 쓰는지 `nvidia-smi`로 확인한다. 그래도 부족하면 `PI05_PRECISION=bf16`을 앞에 붙인다.
+- **π0.5 세부 설정.** 환경변수 `PI05_PRECISION`, `PI05_STEPS`, `PI05_TRT=0`, `PI05_TRT_VISION=0`, `PI05_TRT_PREFIX=0`, `PI05_FAST=0`, `PI05_WARMUP=0`으로 바꾼다. 설명은 `pi05/pi05_fast.py` 머리말에 있다.
