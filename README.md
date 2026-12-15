@@ -95,7 +95,7 @@ GPU 35 GB에서는 배치 32가 메모리 부족으로 실패했다. 배치 8, g
 
 ## π0.5 추론 가속
 
-청크 하나를 만드는 과정은 세 단계다. π0.5는 토큰 열을 관측 쪽 **prefix**(영상·지시문·상태 토큰)와 행동 쪽 **suffix**(노이즈가 섞인 행동 토큰 50개)로 나누고, blockwise causal 마스크로 prefix가 suffix를 보지 않게 한다. ① **vision encoder**(SigLIP)가 카메라 2장을 영상 토큰으로 바꾼다. ② **prefix prefill**: VLM backbone(Gemma 2B)이 prefix 전체를 한 번 통과시켜 각 층의 key·value를 KV 캐시로 저장한다. ③ action expert가 flow matching으로 학습한 속도장 $v_\theta(x_t, t \mid o)$를 전진 Euler 법으로 10스텝 적분해, 가우시안 노이즈를 행동 50개로 바꾼다(디노이징 10스텝, NFE = 10). 기본 구현에서는 ③이 10번 반복되어 시간의 약 70%를 차지했다(1스텝 24.6 ms, 합계 약 246 ms / 349 ms). 최적화 후에는 ① 9 ms, ② 약 41 ms, ③ 1스텝 약 4.3 ms다.
+청크 하나를 만드는 과정은 세 단계다. π0.5는 토큰 열을 관측 쪽 **prefix**(영상·지시문·상태 토큰)와 행동 쪽 **suffix**(노이즈가 섞인 행동 토큰 50개)로 나누고, blockwise causal 마스크로 prefix가 suffix를 보지 않게 한다. ① **vision encoder**(SigLIP)가 카메라 2장을 영상 토큰으로 바꾼다. ② **prefix prefill**: VLM backbone(Gemma 2B 디코더, transformer 블록 18개)이 prefix 전체에 대해 forward pass를 한 번 계산하고, 블록마다 key·value를 KV 캐시로 저장한다. ③ action expert(Gemma 300M, transformer 블록 18개)는 블록 $l$마다 같은 깊이 $l$의 prefix KV 캐시를 self-attention으로 참조한다(두 모델이 깊이별로 attention을 공유하는 mixture-of-experts 형태). action expert가 flow matching으로 학습한 속도장 $v_\theta(x_t, t \mid o)$를 전진 Euler 법으로 10스텝 적분해, 가우시안 노이즈를 행동 50개로 바꾼다(디노이징 10스텝, NFE = 10). 기본 구현에서는 ③이 10번 반복되어 시간의 약 70%를 차지했다(1스텝 24.6 ms, 합계 약 246 ms / 349 ms). 최적화 후에는 ① 9 ms, ② 약 41 ms, ③ 1스텝 약 4.3 ms다.
 
 | 단계 | 내용 | 청크 1개 | 원본 대비 출력 차이 (평균 / 최대) |
 |---|---|---|---|
@@ -111,16 +111,16 @@ GPU 35 GB에서는 배치 32가 메모리 부족으로 실패했다. 배치 8, g
 RTX 5060 8 GB, Windows에서 측정했다. 차이는 관절 6개 기준이다. 비교하자면 같은 계산을 순서만 바꿔도 평균 0.0018, 최대 0.011 차이가 난다.
 
 - **저메모리 로딩.** 빈 모델 뼈대를 만든 뒤 safetensors에서 텐서를 하나씩 읽어 bf16으로 GPU에 넣는다. 단어 표(1 GB)는 CPU에 둔다. 파일을 mmap하지 않는다. Linux가 RAM보다 큰 파일의 매핑을 거부하기 때문이다. GPU 5.86 GB, 로딩 약 10초.
-- **가벼운 추론 경로.** 패딩을 없애 마스크가 필요 없어졌다. 그래서 Gemma 층을 SDPA로 직접 도는 짧은 루프로 바꿨다. 카메라 2장은 한 번에 인코딩하고, prefix prefill로 만든 KV 캐시는 디노이징 10스텝이 같이 쓴다(prefix KV caching).
+- **가벼운 추론 경로.** 패딩을 없애 마스크가 필요 없어졌다. 그래서 Gemma transformer 블록들을 SDPA(scaled dot-product attention)로 직접 순회하는 짧은 루프로 바꿨다. 카메라 2장은 한 번에 인코딩하고, prefix prefill로 만든 KV 캐시는 디노이징 10스텝이 같이 쓴다(prefix KV caching).
 - **디노이징 스텝 엔진.**
-  - action expert 18층의 디노이징 한 스텝(속도장 $v_\theta$ 한 번 계산)을 fp16 엔진으로 만들었다.
-  - 정규화 층은 fp32로 둔다. 내부 값이 최대 약 604까지 커져 fp16으로 제곱하면 넘치기 때문이다(시도 시 평균 오차 0.63).
+  - 디노이징 한 스텝, 즉 action expert(transformer 블록 18개)의 forward pass 1회(속도장 $v_\theta$ 한 번 계산)를 fp16 엔진으로 만들었다.
+  - 정규화(adaRMSNorm)는 fp32로 둔다. 내부 값이 최대 약 604까지 커져 fp16으로 제곱하면 넘치기 때문이다(시도 시 평균 오차 0.63).
   - 타임스텝 조건(adaRMSNorm의 scale·shift·gate)은 시각 $t$에만 의존하므로, 10개 시각에 대해 미리 계산해 둔다.
   - 결과: 디노이징 1스텝 24.6 → 4.2 ms (10스텝 합계 약 246 → 42 ms).
 - **vision encoder 엔진.**
-  - SigLIP 27층을 엔진으로 만들고 LayerNorm은 fp32로 둔다. 21~28 → 9 ms.
-  - 처음 붙였을 때는 오히려 느려졌다(176 ms). 엔진이 대신하는 층의 PyTorch 가중치까지 GPU에 올라가 8 GB를 넘었기 때문이다. 그런 층은 처음부터 GPU에 올리지 않게 바꿨다.
-- **prefix prefill 엔진.** VLM backbone(Gemma 2B) 18층을 엔진으로 만들었다(약 3.6 GB). 입력 토큰 수는 가변 축으로 두고, 잔차는 fp32로 유지하며, 디노이징 스텝에 필요한 K·V만 내보낸다. prefill 약 70 → 41 ms.
+  - SigLIP vision transformer(인코더 블록 27개)의 forward pass를 엔진으로 만들고, LayerNorm은 fp32로 둔다. 21~28 → 9 ms.
+  - 처음 붙였을 때는 오히려 느려졌다(176 ms). 엔진이 대신하는 transformer 블록의 PyTorch 가중치까지 GPU에 올라가 8 GB를 넘었기 때문이다. 그런 블록은 처음부터 GPU에 올리지 않게 바꿨다.
+- **prefix prefill 엔진.** VLM backbone(Gemma 2B 디코더, transformer 블록 18개)의 prefix forward pass를 엔진으로 만들었다(약 3.6 GB). 입력 토큰 수는 가변 축으로 두고, 잔차는 fp32로 유지하며, 디노이징 스텝이 참조할 블록별 K·V만 내보낸다. prefill 약 70 → 41 ms.
 - **메모리.** 엔진 3개를 쓰면 PyTorch 쪽 GPU 메모리는 1.53 GB다. 제어 루프 전체는 약 6.4 GB를 쓴다(화면 출력 약 0.7 GB 포함).
 - **디노이징 스텝 수는 10을 유지했다.** 50스텝 결과와 비교한 평균 차이는 10스텝 0.027, 5스텝 0.048, 2스텝 0.079다. 엔진을 붙인 뒤 1스텝이 약 4.3 ms라 5스텝으로 줄이면 청크당 약 21 ms를 아끼지만, Euler 적분의 이산화 오차가 거의 두 배가 된다.
 - **Linux 확인 (WSL Ubuntu, RTX 5060).** PyTorch만 쓰면 204 ms, 디노이징·vision encoder 엔진을 쓰면 127 ms다. prefix prefill 엔진은 WSL의 RAM 7 GB로는 빌드하지 못했다. 빌드에 RAM 약 10 GB가 필요하다.
