@@ -76,7 +76,7 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python pi05/train_pi05_lowmem.p
   --save_freq=2000 --log_freq=50 --output_dir=outputs/pi05_final_cube --job_name=pi05_final_cube
 ```
 
-- **학습 범위.** 영상 인코더(SigLIP)는 고정하고, 언어 모델(Gemma 2B)과 action expert(Gemma 300M)를 학습했다.
+- **학습 범위.** vision encoder(SigLIP)는 고정하고, VLM backbone(PaliGemma의 Gemma 2B)과 action expert(Gemma 300M)를 학습했다.
 - **나머지 설정.** LeRobot pi05 기본값을 그대로 썼다. AdamW lr 2.5e-5, warmup 후 cosine 감소, 상태·행동 분위수 정규화, chunk 50이다. 영상 증강은 밝기·대비·채도·색조·선명도·작은 회전/이동 중 최대 3개를 무작위로 적용했다.
 
 ### `train_pi05_lowmem.py`가 하는 일
@@ -91,11 +91,11 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python pi05/train_pi05_lowmem.p
 | `save_model_as_safetensor` | 모델 전체를 CPU로 모은 뒤 저장 | 헤더를 먼저 쓰고 텐서를 하나씩 CPU로 옮겨 이어 씀. RAM은 가장 큰 텐서 하나(약 1 GB)만큼 사용 |
 | `save_optimizer_state` | AdamW 상태(모델의 약 2배)를 저장 | 저장하지 않음. 대신 `--resume` 이어 학습은 불가 (추론용 모델은 정상 저장) |
 
-GPU 35 GB에서는 배치 32가 메모리 부족으로 실패했다. 배치 8, gradient checkpointing, 영상 인코더 고정으로 맞췄다.
+GPU 35 GB에서는 배치 32가 메모리 부족으로 실패했다. 배치 8, gradient checkpointing, vision encoder 고정으로 맞췄다.
 
 ## π0.5 추론 가속
 
-청크 하나를 만드는 과정은 세 단계다. ① 카메라 2장을 영상 인코더에 통과시킨다. ② 영상 토큰, 지시문, 상태를 언어 모델에 통과시켜 KV 캐시를 만든다(앞부분). ③ action expert가 flow matching으로 학습한 속도장 $v_\theta(x_t, t \mid o)$를 전진 Euler 법으로 10스텝 적분해, 가우시안 노이즈를 행동 50개로 바꾼다(디노이징 10스텝, NFE = 10). 기본 구현에서는 ③이 10번 반복되어 시간의 약 70%를 차지했다(1스텝 24.6 ms, 합계 약 246 ms / 349 ms). 최적화 후에는 ① 9 ms, ② 약 41 ms, ③ 1스텝 약 4.3 ms다.
+청크 하나를 만드는 과정은 세 단계다. π0.5는 토큰 열을 관측 쪽 **prefix**(영상·지시문·상태 토큰)와 행동 쪽 **suffix**(노이즈가 섞인 행동 토큰 50개)로 나누고, blockwise causal 마스크로 prefix가 suffix를 보지 않게 한다. ① **vision encoder**(SigLIP)가 카메라 2장을 영상 토큰으로 바꾼다. ② **prefix prefill**: VLM backbone(Gemma 2B)이 prefix 전체를 한 번 통과시켜 각 층의 key·value를 KV 캐시로 저장한다. ③ action expert가 flow matching으로 학습한 속도장 $v_\theta(x_t, t \mid o)$를 전진 Euler 법으로 10스텝 적분해, 가우시안 노이즈를 행동 50개로 바꾼다(디노이징 10스텝, NFE = 10). 기본 구현에서는 ③이 10번 반복되어 시간의 약 70%를 차지했다(1스텝 24.6 ms, 합계 약 246 ms / 349 ms). 최적화 후에는 ① 9 ms, ② 약 41 ms, ③ 1스텝 약 4.3 ms다.
 
 | 단계 | 내용 | 청크 1개 | 원본 대비 출력 차이 (평균 / 최대) |
 |---|---|---|---|
@@ -103,27 +103,27 @@ GPU 35 GB에서는 배치 32가 메모리 부족으로 실패했다. 배치 8, g
 | 1 | 지시문 패딩 토큰 제거 (200칸 → 실제 길이) | 326 ms | 0.0011 / 0.024 (32차원) |
 | 2 | 저메모리 로딩 + 가벼운 추론 경로 | 270 ms | 0.0021 / 0.015 |
 | 3 | + 디노이징 스텝 TensorRT 엔진 | 154 ms | 0.0023 / 0.013 |
-| 4 | + 영상 인코더 TensorRT 엔진 | 142 ms | 0.0013 / 0.013 |
-| 5 | + 언어 모델 앞부분 TensorRT 엔진 | 113 ms | 0.0024 / 0.028 |
+| 4 | + vision encoder TensorRT 엔진 | 142 ms | 0.0013 / 0.013 |
+| 5 | + prefix prefill (VLM backbone) TensorRT 엔진 | 113 ms | 0.0024 / 0.028 |
 | 6 | + 타임스텝 조건(adaRMSNorm) 미리 계산 (제어 루프 안 측정) | 95~97 ms | 0.0023 / 0.028 |
 | **최종** | **벤치마크 (`trt_pi05.py bench`)** | **89 ms** | **0.0025 / 0.0077** |
 
 RTX 5060 8 GB, Windows에서 측정했다. 차이는 관절 6개 기준이다. 비교하자면 같은 계산을 순서만 바꿔도 평균 0.0018, 최대 0.011 차이가 난다.
 
 - **저메모리 로딩.** 빈 모델 뼈대를 만든 뒤 safetensors에서 텐서를 하나씩 읽어 bf16으로 GPU에 넣는다. 단어 표(1 GB)는 CPU에 둔다. 파일을 mmap하지 않는다. Linux가 RAM보다 큰 파일의 매핑을 거부하기 때문이다. GPU 5.86 GB, 로딩 약 10초.
-- **가벼운 추론 경로.** 패딩을 없애 마스크가 필요 없어졌다. 그래서 Gemma 층을 SDPA로 직접 도는 짧은 루프로 바꿨다. 카메라 2장은 한 번에 인코딩하고, 언어 모델 앞부분의 KV 캐시는 디노이징 10스텝이 같이 쓴다(prefix KV caching).
+- **가벼운 추론 경로.** 패딩을 없애 마스크가 필요 없어졌다. 그래서 Gemma 층을 SDPA로 직접 도는 짧은 루프로 바꿨다. 카메라 2장은 한 번에 인코딩하고, prefix prefill로 만든 KV 캐시는 디노이징 10스텝이 같이 쓴다(prefix KV caching).
 - **디노이징 스텝 엔진.**
   - action expert 18층의 디노이징 한 스텝(속도장 $v_\theta$ 한 번 계산)을 fp16 엔진으로 만들었다.
   - 정규화 층은 fp32로 둔다. 내부 값이 최대 약 604까지 커져 fp16으로 제곱하면 넘치기 때문이다(시도 시 평균 오차 0.63).
   - 타임스텝 조건(adaRMSNorm의 scale·shift·gate)은 시각 $t$에만 의존하므로, 10개 시각에 대해 미리 계산해 둔다.
   - 결과: 디노이징 1스텝 24.6 → 4.2 ms (10스텝 합계 약 246 → 42 ms).
-- **영상 엔진.**
+- **vision encoder 엔진.**
   - SigLIP 27층을 엔진으로 만들고 LayerNorm은 fp32로 둔다. 21~28 → 9 ms.
   - 처음 붙였을 때는 오히려 느려졌다(176 ms). 엔진이 대신하는 층의 PyTorch 가중치까지 GPU에 올라가 8 GB를 넘었기 때문이다. 그런 층은 처음부터 GPU에 올리지 않게 바꿨다.
-- **앞부분 엔진.** Gemma 2B 18층을 엔진으로 만들었다(약 3.6 GB). 입력 토큰 수는 가변 축으로 두고, 잔차는 fp32로 유지하며, 디노이징 스텝에 필요한 K·V만 내보낸다. 앞부분 약 70 → 41 ms.
+- **prefix prefill 엔진.** VLM backbone(Gemma 2B) 18층을 엔진으로 만들었다(약 3.6 GB). 입력 토큰 수는 가변 축으로 두고, 잔차는 fp32로 유지하며, 디노이징 스텝에 필요한 K·V만 내보낸다. prefill 약 70 → 41 ms.
 - **메모리.** 엔진 3개를 쓰면 PyTorch 쪽 GPU 메모리는 1.53 GB다. 제어 루프 전체는 약 6.4 GB를 쓴다(화면 출력 약 0.7 GB 포함).
 - **디노이징 스텝 수는 10을 유지했다.** 50스텝 결과와 비교한 평균 차이는 10스텝 0.027, 5스텝 0.048, 2스텝 0.079다. 엔진을 붙인 뒤 1스텝이 약 4.3 ms라 5스텝으로 줄이면 청크당 약 21 ms를 아끼지만, Euler 적분의 이산화 오차가 거의 두 배가 된다.
-- **Linux 확인 (WSL Ubuntu, RTX 5060).** PyTorch만 쓰면 204 ms, 디노이징·영상 엔진을 쓰면 127 ms다. 앞부분 엔진은 WSL의 RAM 7 GB로는 빌드하지 못했다. 빌드에 RAM 약 10 GB가 필요하다.
+- **Linux 확인 (WSL Ubuntu, RTX 5060).** PyTorch만 쓰면 204 ms, 디노이징·vision encoder 엔진을 쓰면 127 ms다. prefix prefill 엔진은 WSL의 RAM 7 GB로는 빌드하지 못했다. 빌드에 RAM 약 10 GB가 필요하다.
 
 ## Diffusion Policy 추론 가속
 
@@ -162,7 +162,7 @@ ROBOT_PORT=/dev/ttyACM1 GRIPPER_CAM=/dev/video2 TOP_CAM=/dev/video0 MODEL=model/
 1. `accelerate`, `onnx`, `tensorrt-cu12/13`이 없으면 설치한다. torch와 lerobot은 건드리지 않는다.
 2. 환경의 transformers가 5.4~5.5가 아니면 `pi05/_tf55/`에만 5.5를 따로 설치한다.
 3. 토크나이저를 `pi05/paligemma_tokenizer/`에 준비한다. 원본 `google/paligemma-3b-pt-224`는 승인제다. 승인이 없으면 다른 PC의 이 폴더(17 MB)를 복사한다.
-4. 엔진 3개를 각각 별도 프로세스로 빌드한다. 앞부분 엔진이 RAM 부족으로 실패하면 경고만 내고, 그 부분은 PyTorch로 돈다.
+4. 엔진 3개를 각각 별도 프로세스로 빌드한다. prefix prefill 엔진이 RAM 부족으로 실패하면 경고만 내고, 그 부분은 PyTorch로 돈다.
 5. PyTorch와 엔진 조합별로 청크 시간과 출력 차이를 출력한다. 차이 평균이 0.01을 넘는 엔진은 쓰지 않는다.
 
 `run_pi05.sh` 변수는 앞에 붙여 바꾼다. 뒤에 붙인 인자는 `lerobot-rollout`으로 그대로 전달된다.
@@ -176,7 +176,7 @@ ROBOT_PORT=/dev/ttyACM1 GRIPPER_CAM=/dev/video2 TOP_CAM=/dev/video0 MODEL=model/
 | `DURATION` | 120 | 실행 시간(초) |
 | `STEPS` | 10 | 디노이징 스텝 수 (Euler 적분 스텝, NFE) |
 | `REC=1` | – | 모델이 본 화면·상태·명령을 `tools/rec/`에 저장 |
-| `RTC=1` | – | 추론을 뒤에서 돌려 끊김 없이 이어 붙임. 디노이징·앞부분 엔진은 쓰지 못해 청크당 300 ms 이상 |
+| `RTC=1` | – | 추론을 뒤에서 돌려 끊김 없이 이어 붙임. 디노이징·prefix prefill 엔진은 쓰지 못해 청크당 300 ms 이상 |
 | `NO_TRT=1` | – | 엔진 없이 PyTorch로 실행 |
 
 실행 로그에 다음 세 줄이 보이면 엔진이 모두 적용된 것이다.
@@ -187,7 +187,7 @@ ROBOT_PORT=/dev/ttyACM1 GRIPPER_CAM=/dev/video2 TOP_CAM=/dev/video0 MODEL=model/
 [pi05] 언어 모델 앞부분을 TensorRT 엔진으로 실행: pi05_prefix_fp16.engine
 ```
 
-로그의 "다듬기"는 디노이징 스텝을 가리킨다.
+로그의 "다듬기"는 디노이징 스텝, "영상 인코더"는 vision encoder, "언어 모델 앞부분"은 prefix prefill을 가리킨다.
 
 ### Diffusion Policy, Ubuntu
 
